@@ -22,7 +22,7 @@ pub data ScalarStyle {
 }
 
 instance Eq ScalarStyle {
-    def eq(a: ScalarStyle, b: ScalarStyle): Bool = match (a, b) {
+    def (==)(a: ScalarStyle, b: ScalarStyle): Bool = match (a, b) {
         (Plain, Plain) -> true,
         (SingleQuoted, SingleQuoted) -> true,
         (DoubleQuoted, DoubleQuoted) -> true,

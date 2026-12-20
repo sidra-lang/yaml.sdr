@@ -318,9 +318,9 @@ pub def stringifyAll(docs: List Value): String = {
 }
 
 /// Encode `x` via `std.codec.Encode` and serialize to canonical YAML 1.2 text.
-pub def toYaml(x): forall a. (Encode a) => a -> String =
+pub def (Encode a) => toYaml(x: a): String =
     stringify(encode(x))
 
 /// Encode `x` via `std.codec.Encode` and serialize to YAML 1.2 text with custom `EmitOptions`.
-pub def toYamlWith(opts, x): forall a. (Encode a) => (EmitOptions, a) -> String =
+pub def (Encode a) => toYamlWith(opts: EmitOptions, x: a): String =
     stringifyWith(opts, encode(x))
