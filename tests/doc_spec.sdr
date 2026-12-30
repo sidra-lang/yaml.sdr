@@ -4,82 +4,82 @@ use std.eff.{runFail}
 use sys.io.{print}
 use yaml.doc.{parseDoc, parseDocStr}
 use yaml.doc_tape.{
-    YamlDoc, NodeKind, KNull, QueryOut, runQueryOut,
-    resolvePath, nodeKindOf, emitPathStr,
-    getPathStr, getPathInt, getPathFloat, getPathBool, getPathLen
+  YamlDoc, NodeKind, KNull, QueryOut, runQueryOut,
+  resolvePath, nodeKindOf, emitPathStr,
+  getPathStr, getPathInt, getPathFloat, getPathBool, getPathLen
 }
 
 def assertTrue(cond: Bool, msg: String): Void =
-    if (!cond) panic(f"ASSERTION FAILED: {msg}") else ()
+  if (!cond) panic(f"ASSERTION FAILED: {msg}") else ()
 
 def mustDoc(raw: String): YamlDoc = match parseDocStr(raw) {
-    Ok(d) -> d,
-    Err(e) -> panic(f"expected valid YAML, got error: {e}"),
+  Ok(d) -> d,
+  Err(e) -> panic(f"expected valid YAML, got error: {e}"),
 }
 
 def main(): Void = {
-    let src = "%YAML 1.2\n---\n"
-        + "apiVersion: apps/v1\n"
-        + "defaults: &base\n"
-        + "  retries: 3\n"
-        + "  timeout: 1.5\n"
-        + "  enabled: true\n"
-        + "  empty: null\n"
-        + "  tilde: ~\n"
-        + "service:\n"
-        + "  <<: *base\n"
-        + "  name: sidra-api\n"
-        + "  retries: 5\n"
-        + "  hex_val: 0xff\n"
-        + "  oct_val: 0o77\n"
-        + "  ports: [8080, 9090]\n"
-        + "  labels: { env: prod, tier: \"edge\\n1\" }\n"
-        + "  sq: 'it''s ok'\n"
-        + "  lit: |-\n"
-        + "    line one\n"
-        + "    line two\n"
-        + "  folded: >-\n"
-        + "    hello\n"
-        + "    world\n"
-        + "  items:\n"
-        + "    - id: 1\n"
-        + "      role: leader\n"
-        + "    - id: 2\n"
-        + "      role: follower\n"
-        + "...\n";
+  let src = "%YAML 1.2\n---\n"
+    + "apiVersion: apps/v1\n"
+    + "defaults: &base\n"
+    + "  retries: 3\n"
+    + "  timeout: 1.5\n"
+    + "  enabled: true\n"
+    + "  empty: null\n"
+    + "  tilde: ~\n"
+    + "service:\n"
+    + "  <<: *base\n"
+    + "  name: sidra-api\n"
+    + "  retries: 5\n"
+    + "  hex_val: 0xff\n"
+    + "  oct_val: 0o77\n"
+    + "  ports: [8080, 9090]\n"
+    + "  labels: { env: prod, tier: \"edge\\n1\" }\n"
+    + "  sq: 'it''s ok'\n"
+    + "  lit: |-\n"
+    + "    line one\n"
+    + "    line two\n"
+    + "  folded: >-\n"
+    + "    hello\n"
+    + "    world\n"
+    + "  items:\n"
+    + "    - id: 1\n"
+    + "      role: leader\n"
+    + "    - id: 2\n"
+    + "      role: follower\n"
+    + "...\n";
 
-    let doc = mustDoc(src);
-    assertTrue(match runFail(() -> getPathStr(doc, "apiVersion")) { Ok(s) -> s == "apps/v1", _ -> false }, "apiVersion");
-    assertTrue(match runFail(() -> getPathStr(doc, "service.name")) { Ok(s) -> s == "sidra-api", _ -> false }, "service.name");
-    assertTrue(match runFail(() -> getPathInt(doc, "service.retries")) { Ok(5) -> true, _ -> false }, "merge override");
-    assertTrue(match runFail(() -> getPathBool(doc, "service.enabled")) { Ok(true) -> true, _ -> false }, "merge bool");
-    assertTrue(match runFail(() -> getPathFloat(doc, "service.timeout")) { Ok(f) -> f == 1.5, _ -> false }, "merge float");
-    assertTrue(match runFail(() -> getPathInt(doc, "service.hex_val")) { Ok(255) -> true, _ -> false }, "hex");
-    assertTrue(match runFail(() -> getPathInt(doc, "service.oct_val")) { Ok(63) -> true, _ -> false }, "oct");
-    assertTrue(match runFail(() -> getPathLen(doc, "service.ports")) { Ok(2) -> true, _ -> false }, "ports len");
-    assertTrue(match runFail(() -> getPathInt(doc, "service.ports.1")) { Ok(9090) -> true, _ -> false }, "ports.1");
-    assertTrue(match runFail(() -> getPathStr(doc, "service.labels.tier")) { Ok(s) -> s == "edge\n1", _ -> false }, "flow esc");
-    assertTrue(match runFail(() -> getPathStr(doc, "service.sq")) { Ok(s) -> s == "it's ok", _ -> false }, "sq");
-    assertTrue(match runFail(() -> getPathStr(doc, "service.lit")) { Ok(s) -> s == "line one\nline two", _ -> false }, "lit");
-    assertTrue(match runFail(() -> getPathStr(doc, "service.folded")) { Ok(s) -> s == "hello world", _ -> false }, "folded");
-    assertTrue(match runFail(() -> getPathInt(doc, "service.items.0.id")) { Ok(1) -> true, _ -> false }, "items.0");
-    assertTrue(match runFail(() -> getPathStr(doc, "service.items.1.role")) { Ok(s) -> s == "follower", _ -> false }, "items.1");
-    match resolvePath(doc, "defaults.empty") {
-        Some(idx) -> assertTrue(nodeKindOf(doc, idx) == KNull, "null kind"),
-        None -> panic("missing defaults.empty"),
-    };
-    let rendered = match runFail(() -> runQueryOut(() -> {
-        QueryOut.text("ok:");
-        emitPathStr(doc, "service.name")
-    })) {
-        Ok(s) -> s,
-        Err(e) -> panic(e),
-    };
-    assertTrue(rendered == "ok:sidra-api", "QueryOut L1");
-    let doc2 = match runFail(() -> parseDoc(immBytesFromString("k: 42\n"))) {
-        Ok(d) -> d,
-        Err(e) -> panic(e),
-    };
-    assertTrue(match runFail(() -> getPathInt(doc2, "k")) { Ok(42) -> true, _ -> false }, "parseDoc");
-    print("PASS [yaml.doc]: all YamlDoc tests verified\n")
+  let doc = mustDoc(src);
+  assertTrue(match runFail(() -> getPathStr(doc, "apiVersion")) { Ok(s) -> s == "apps/v1", _ -> false }, "apiVersion");
+  assertTrue(match runFail(() -> getPathStr(doc, "service.name")) { Ok(s) -> s == "sidra-api", _ -> false }, "service.name");
+  assertTrue(match runFail(() -> getPathInt(doc, "service.retries")) { Ok(5) -> true, _ -> false }, "merge override");
+  assertTrue(match runFail(() -> getPathBool(doc, "service.enabled")) { Ok(true) -> true, _ -> false }, "merge bool");
+  assertTrue(match runFail(() -> getPathFloat(doc, "service.timeout")) { Ok(f) -> f == 1.5, _ -> false }, "merge float");
+  assertTrue(match runFail(() -> getPathInt(doc, "service.hex_val")) { Ok(255) -> true, _ -> false }, "hex");
+  assertTrue(match runFail(() -> getPathInt(doc, "service.oct_val")) { Ok(63) -> true, _ -> false }, "oct");
+  assertTrue(match runFail(() -> getPathLen(doc, "service.ports")) { Ok(2) -> true, _ -> false }, "ports len");
+  assertTrue(match runFail(() -> getPathInt(doc, "service.ports.1")) { Ok(9090) -> true, _ -> false }, "ports.1");
+  assertTrue(match runFail(() -> getPathStr(doc, "service.labels.tier")) { Ok(s) -> s == "edge\n1", _ -> false }, "flow esc");
+  assertTrue(match runFail(() -> getPathStr(doc, "service.sq")) { Ok(s) -> s == "it's ok", _ -> false }, "sq");
+  assertTrue(match runFail(() -> getPathStr(doc, "service.lit")) { Ok(s) -> s == "line one\nline two", _ -> false }, "lit");
+  assertTrue(match runFail(() -> getPathStr(doc, "service.folded")) { Ok(s) -> s == "hello world", _ -> false }, "folded");
+  assertTrue(match runFail(() -> getPathInt(doc, "service.items.0.id")) { Ok(1) -> true, _ -> false }, "items.0");
+  assertTrue(match runFail(() -> getPathStr(doc, "service.items.1.role")) { Ok(s) -> s == "follower", _ -> false }, "items.1");
+  match resolvePath(doc, "defaults.empty") {
+    Some(idx) -> assertTrue(nodeKindOf(doc, idx) == KNull, "null kind"),
+    None -> panic("missing defaults.empty"),
+  };
+  let rendered = match runFail(() -> runQueryOut(() -> {
+    QueryOut.text("ok:");
+    emitPathStr(doc, "service.name")
+  })) {
+    Ok(s) -> s,
+    Err(e) -> panic(e),
+  };
+  assertTrue(rendered == "ok:sidra-api", "QueryOut L1");
+  let doc2 = match runFail(() -> parseDoc(immBytesFromString("k: 42\n"))) {
+    Ok(d) -> d,
+    Err(e) -> panic(e),
+  };
+  assertTrue(match runFail(() -> getPathInt(doc2, "k")) { Ok(42) -> true, _ -> false }, "parseDoc");
+  print("PASS [yaml.doc]: all YamlDoc tests verified\n")
 }
