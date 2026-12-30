@@ -3,7 +3,8 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listMap}
+use std.list.listRev
+use std.control.map
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapContains, mapInsert}
 use std.str.{intToStr, i64ToStr, floatToStr, parseInt64, parseFloat}
