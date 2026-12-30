@@ -1,0 +1,1076 @@
+// Pure Functional, Zero-Cell YAML 1.2 (Core Schema) Zero-Copy Document Parser (`yaml.doc`)
+// Zero `Cell`, zero `while`, zero `unsafe`, zero raw `Ptr`, zero bit-packing leaks.
+// Internal hot engine is pure `/ {}` (zero L2 `$EffRes` allocation per line);
+// public API exposes `Fail String` & `Result`.
+use std.bytes.{ImmBytes, immBytesLen, immBytesGet, immBytesFromString, immBytesSliceToString}
+use std.eff.{Fail, runFail}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use yaml.doc_cursor.{
+    isAsciiDigit, hexNibble, isHorizWs,
+    skipHorizWsAt, scanEolPos, skipNextLineAt, scanDqPos, scanSqPos, scanYamlPlainAt,
+    sliceEqStrAt, parseFloatRange
+}
+use yaml.doc_tape.{
+    YamlDoc, TapeBuilder,
+    builderNew, finishDoc,
+    emitNull, emitBool, emitInt, emitFloat, emitStr, emitAlias, mergeTableInto,
+    beginTable, endTable, beginArray, endArray,
+    beginIndexedArray, pushIndexedElem, endIndexedArray,
+    arenaBegin, arenaLen, arenaPushByte, arenaPushUtf8
+}
+
+// ── Line Navigation & Whitespace Helpers (Pure `/ {}`, Zero Alloc) ───────────
+
+def isSepOrEnd(src: ImmBytes, n: Int, p: Int): Bool =
+    if (p >= n) true
+    else {
+        let b = immBytesGet(src, p);
+        b == 10 || b == 13 || b == 32 || b == 9
+    }
+
+// Find next content line. Returns (pos, indent):
+// indent == -1 means EOF / `...`; indent == -2 means illegal tab in indentation!
+def nextContentLineAt(src: ImmBytes, n: Int, p0: Int): (Int, Int) =
+    for (p = p0) {
+        if (p >= n) (n, -1)
+        else {
+            let q = for (i = p) {
+                if (i < n && immBytesGet(src, i) == 32) continue(i + 1) else i
+            };
+            let indent = q - p;
+            if (q >= n) (n, -1)
+            else {
+                let c = immBytesGet(src, q);
+                if (c == 10) continue(q + 1)
+                else if (c == 13) continue(if (q + 1 < n && immBytesGet(src, q + 1) == 10) q + 2 else q + 1)
+                else if (c == 35) continue(skipNextLineAt(src, n, q + 1))
+                else if (c == 9) {
+                    // Tab in indentation: allowed ONLY if rest of line is blank or comment
+                    let afterWs = skipHorizWsAt(src, n, q);
+                    if (afterWs >= n) (n, -1)
+                    else {
+                        let b = immBytesGet(src, afterWs);
+                        if (b == 10 || b == 13 || b == 35) continue(skipNextLineAt(src, n, afterWs))
+                        else (q, -2)
+                    }
+                } else if (indent == 0 && c == 37) continue(skipNextLineAt(src, n, q + 1))
+                else if (indent == 0 && c == 45 && q + 2 < n && immBytesGet(src, q + 1) == 45 && immBytesGet(src, q + 2) == 45 && isSepOrEnd(src, n, q + 3)) {
+                    let after = skipHorizWsAt(src, n, q + 3);
+                    if (after >= n) (n, -1)
+                    else {
+                        let b = immBytesGet(src, after);
+                        if (b == 10 || b == 13 || b == 35) continue(skipNextLineAt(src, n, after))
+                        else (after, 0)
+                    }
+                } else if (indent == 0 && c == 46 && q + 2 < n && immBytesGet(src, q + 1) == 46 && immBytesGet(src, q + 2) == 46 && isSepOrEnd(src, n, q + 3)) {
+                    (n, -1)
+                } else (q, indent)
+            }
+        }
+    }
+
+def skipFlowWsAt(src: ImmBytes, n: Int, p0: Int): Int =
+    for (p = p0) {
+        if (p >= n) n
+        else {
+            let b = immBytesGet(src, p);
+            if (b == 32 || b == 9 || b == 10 || b == 13) continue(p + 1)
+            else if (b == 35) continue(scanEolPos(src, n, p + 1))
+            else p
+        }
+    }
+
+def expectRestBlankOrComment(src: ImmBytes, n: Int, p0: Int): Int = {
+    let p = skipHorizWsAt(src, n, p0);
+    if (p >= n) n
+    else {
+        let b = immBytesGet(src, p);
+        if (b == 10) p + 1
+        else if (b == 13) if (p + 1 < n && immBytesGet(src, p + 1) == 10) p + 2 else p + 1
+        else if (b == 35) skipNextLineAt(src, n, p + 1)
+        else -1
+    }
+}
+
+// ── Quoted & Block Scalar Parsers (Pure `/ {}`, Zero-Alloc Fast Path) ────────
+
+def parseHexAt(src: ImmBytes, n: Int, p0: Int, cnt: Int): Int =
+    if (p0 + cnt > n) -1
+    else for (i = 0, acc = 0) {
+        if (i < cnt) {
+            let d = hexNibble(immBytesGet(src, p0 + i));
+            if (d < 0) -1 else continue(i + 1, (acc << 4) | d)
+        } else acc
+    }
+
+def parseDqAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int): (Int, Int, Bool, Int) = {
+    let stop = scanDqPos(src, n, p0);
+    if (stop < n && immBytesGet(src, stop) == 34) (p0, stop - p0, false, stop + 1)
+    else {
+        let aStart = arenaBegin(b);
+        let nextP = for (p = p0) {
+            if (p >= n) -1
+            else {
+                let s = scanDqPos(src, n, p);
+                let _ = for (k = p) {
+                    if (k < s) { arenaPushByte(b, immBytesGet(src, k)); continue(k + 1) } else ()
+                };
+                if (s >= n) -1
+                else {
+                    let ch = immBytesGet(src, s);
+                    if (ch == 34) s + 1
+                    else if (ch == 92) {
+                        if (s + 1 >= n) -1
+                        else {
+                            let ec = immBytesGet(src, s + 1);
+                            let np = match ec {
+                                48 -> { arenaPushByte(b, 0); s + 2 },
+                                97 -> { arenaPushByte(b, 7); s + 2 },
+                                98 -> { arenaPushByte(b, 8); s + 2 },
+                                116 -> { arenaPushByte(b, 9); s + 2 },
+                                9 -> { arenaPushByte(b, 9); s + 2 },
+                                110 -> { arenaPushByte(b, 10); s + 2 },
+                                118 -> { arenaPushByte(b, 11); s + 2 },
+                                102 -> { arenaPushByte(b, 12); s + 2 },
+                                114 -> { arenaPushByte(b, 13); s + 2 },
+                                101 -> { arenaPushByte(b, 27); s + 2 },
+                                32 -> { arenaPushByte(b, 32); s + 2 },
+                                34 -> { arenaPushByte(b, 34); s + 2 },
+                                47 -> { arenaPushByte(b, 47); s + 2 },
+                                92 -> { arenaPushByte(b, 92); s + 2 },
+                                78 -> { arenaPushUtf8(b, 133); s + 2 },
+                                95 -> { arenaPushUtf8(b, 160); s + 2 },
+                                76 -> { arenaPushUtf8(b, 8232); s + 2 },
+                                80 -> { arenaPushUtf8(b, 8233); s + 2 },
+                                120 -> {
+                                    let cp = parseHexAt(src, n, s + 2, 2);
+                                    if (cp < 0) -1 else { arenaPushUtf8(b, cp); s + 4 }
+                                },
+                                117 -> {
+                                    let cp = parseHexAt(src, n, s + 2, 4);
+                                    if (cp < 0) -1 else { arenaPushUtf8(b, cp); s + 6 }
+                                },
+                                85 -> {
+                                    let cp = parseHexAt(src, n, s + 2, 8);
+                                    if (cp < 0) -1 else { arenaPushUtf8(b, cp); s + 10 }
+                                },
+                                10 -> skipHorizWsAt(src, n, s + 2),
+                                13 -> {
+                                    let a = if (s + 2 < n && immBytesGet(src, s + 2) == 10) s + 3 else s + 2;
+                                    skipHorizWsAt(src, n, a)
+                                },
+                                _ -> -1,
+                            };
+                            if (np < 0) -1 else continue(np)
+                        }
+                    } else if (ch == 10 || ch == 13) {
+                        let afterNl = if (ch == 13 && s + 1 < n && immBytesGet(src, s + 1) == 10) s + 2 else s + 1;
+                        let (extraNls, afterWs) = for (q = afterNl, nls = 0) {
+                            let q1 = skipHorizWsAt(src, n, q);
+                            if (q1 < n && immBytesGet(src, q1) == 10) continue(q1 + 1, nls + 1)
+                            else if (q1 < n && immBytesGet(src, q1) == 13) {
+                                continue(if (q1 + 1 < n && immBytesGet(src, q1 + 1) == 10) q1 + 2 else q1 + 1, nls + 1)
+                            } else (nls, q1)
+                        };
+                        if (extraNls == 0) arenaPushByte(b, 32)
+                        else {
+                            let _ = for (i = 0) { if (i < extraNls) { arenaPushByte(b, 10); continue(i + 1) } else () };
+                            ()
+                        };
+                        continue(afterWs)
+                    } else {
+                        arenaPushByte(b, ch);
+                        continue(s + 1)
+                    }
+                }
+            }
+        };
+        if (nextP < 0) (0, 0, false, -1)
+        else (aStart, arenaLen(b) - aStart, true, nextP)
+    }
+}
+
+def parseSqAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int): (Int, Int, Bool, Int) = {
+    let stop = scanSqPos(src, n, p0);
+    if (stop < n && immBytesGet(src, stop) == 39 && (stop + 1 >= n || immBytesGet(src, stop + 1) != 39)) {
+        (p0, stop - p0, false, stop + 1)
+    } else {
+        let aStart = arenaBegin(b);
+        let nextP = for (p = p0) {
+            if (p >= n) -1
+            else {
+                let s = scanSqPos(src, n, p);
+                let _ = for (k = p) {
+                    if (k < s) { arenaPushByte(b, immBytesGet(src, k)); continue(k + 1) } else ()
+                };
+                if (s >= n) -1
+                else {
+                    let ch = immBytesGet(src, s);
+                    if (ch == 39) {
+                        if (s + 1 < n && immBytesGet(src, s + 1) == 39) {
+                            arenaPushByte(b, 39);
+                            continue(s + 2)
+                        } else s + 1
+                    } else if (ch == 10 || ch == 13) {
+                        let afterNl = if (ch == 13 && s + 1 < n && immBytesGet(src, s + 1) == 10) s + 2 else s + 1;
+                        let (extraNls, afterWs) = for (q = afterNl, nls = 0) {
+                            let q1 = skipHorizWsAt(src, n, q);
+                            if (q1 < n && immBytesGet(src, q1) == 10) continue(q1 + 1, nls + 1)
+                            else if (q1 < n && immBytesGet(src, q1) == 13) {
+                                continue(if (q1 + 1 < n && immBytesGet(src, q1 + 1) == 10) q1 + 2 else q1 + 1, nls + 1)
+                            } else (nls, q1)
+                        };
+                        if (extraNls == 0) arenaPushByte(b, 32)
+                        else {
+                            let _ = for (i = 0) { if (i < extraNls) { arenaPushByte(b, 10); continue(i + 1) } else () };
+                            ()
+                        };
+                        continue(afterWs)
+                    } else -1
+                }
+            }
+        };
+        if (nextP < 0) (0, 0, false, -1)
+        else (aStart, arenaLen(b) - aStart, true, nextP)
+    }
+}
+
+// chomp: 0=clip, 1=strip('-'), 2=keep('+')
+def parseBlockScalarAt(b: TapeBuilder, src: ImmBytes, n: Int, isLiteral: Bool, parentIndent: Int, pHdr: Int): (Int, Int, Int) = {
+    let (chomp, expIndent, pAfterHdr) = for (p = pHdr, ch = 0, ei = 0) {
+        if (p < n) {
+            let byte = immBytesGet(src, p);
+            if (byte == 45 && ch == 0) continue(p + 1, 1, ei)
+            else if (byte == 43 && ch == 0) continue(p + 1, 2, ei)
+            else if (byte >= 49 && byte <= 57 && ei == 0) continue(p + 1, ch, byte - 48)
+            else (ch, ei, p)
+        } else (ch, ei, p)
+    };
+    let pBody = expectRestBlankOrComment(src, n, pAfterHdr);
+    if (pBody < 0) (0, 0, -1)
+    else {
+        let aStart = arenaBegin(b);
+        let initInd = if (expIndent > 0) (if (parentIndent < 0) expIndent else parentIndent + expIndent) else -1;
+        let (pEnd, trailEmpty, hasContent) = for (p = pBody, blkInd = initInd, empties = 0, anyLine = false, prevMore = false) {
+            if (p >= n) (p, empties, anyLine)
+            else {
+                let afterSp = for (i = p) {
+                    if (i < n && immBytesGet(src, i) == 32) continue(i + 1) else i
+                };
+                let spCnt = afterSp - p;
+                let eol = scanEolPos(src, n, afterSp);
+                let nextL = skipNextLineAt(src, n, eol);
+                if (afterSp == eol) continue(nextL, blkInd, empties + 1, anyLine, prevMore)
+                else {
+                    let effInd = if (blkInd >= 0) blkInd else if (spCnt > parentIndent) spCnt else -1;
+                    if (effInd < 0 || spCnt < effInd) (p, empties, anyLine)
+                    else {
+                        let lineStart = p + effInd;
+                        let isMore = spCnt > effInd;
+                        if (anyLine) {
+                            if (isLiteral || isMore || prevMore) {
+                                let _ = for (i = 0) { if (i < empties + 1) { arenaPushByte(b, 10); continue(i + 1) } else () };
+                                ()
+                            } else if (empties == 0) arenaPushByte(b, 32)
+                            else {
+                                let _ = for (i = 0) { if (i < empties) { arenaPushByte(b, 10); continue(i + 1) } else () };
+                                ()
+                            }
+                        } else if (empties > 0) {
+                            let _ = for (i = 0) { if (i < empties) { arenaPushByte(b, 10); continue(i + 1) } else () };
+                            ()
+                        };
+                        let _ = for (k = lineStart) {
+                            if (k < eol) { arenaPushByte(b, immBytesGet(src, k)); continue(k + 1) } else ()
+                        };
+                        continue(nextL, effInd, 0, true, isMore)
+                    }
+                }
+            }
+        };
+        let _ =
+            if (chomp == 1) ()
+            else if (chomp == 0) { if (hasContent) arenaPushByte(b, 10) else () }
+            else {
+                let totalNls = (if (hasContent) 1 else 0) + trailEmpty;
+                let _ = for (i = 0) { if (i < totalNls) { arenaPushByte(b, 10); continue(i + 1) } else () };
+                ()
+            };
+        (aStart, arenaLen(b) - aStart, pEnd)
+    }
+}
+
+// ── YAML 1.2 Core Schema Plain Scalar Emitter (Zero Alloc) ───────────────────
+
+def emitPlainScalarAt(b: TapeBuilder, src: ImmBytes, kOff: Int, kLen: Int, kArena: Bool, start: Int, endPos: Int, forceStr: Bool): Int = {
+    let len = endPos - start;
+    if (forceStr) emitStr(b, kOff, kLen, kArena, start, len, false)
+    else if (len <= 0) emitNull(b, kOff, kLen, kArena)
+    else {
+        let c0 = immBytesGet(src, start);
+        if (c0 >= 48 && c0 <= 57) {
+            if (c0 == 48 && len >= 3 && (immBytesGet(src, start + 1) == 120 || immBytesGet(src, start + 1) == 111)) {
+                let base = if (immBytesGet(src, start + 1) == 120) 16 else 8;
+                let (ok, val) = for (i = start + 2, acc = 0) {
+                    if (i < endPos) {
+                        let d = hexNibble(immBytesGet(src, i));
+                        if (d >= 0 && d < base) continue(i + 1, acc * base + d) else (false, 0)
+                    } else (true, acc)
+                };
+                if (ok) emitInt(b, kOff, kLen, kArena, val)
+                else emitStr(b, kOff, kLen, kArena, start, len, false)
+            } else {
+                let (acc, p) = for (i = start + 1, v = c0 - 48) {
+                    if (i < endPos) {
+                        let ch = immBytesGet(src, i);
+                        if (isAsciiDigit(ch)) continue(i + 1, v * 10 + (ch - 48)) else (v, i)
+                    } else (v, i)
+                };
+                if (p == endPos) emitInt(b, kOff, kLen, kArena, acc)
+                else if (immBytesGet(src, p) == 46) {
+                    let (fMant, fCnt, fp) = for (i = p + 1, m = acc, fc = 0) {
+                        if (i < endPos) {
+                            let ch = immBytesGet(src, i);
+                            if (isAsciiDigit(ch)) continue(i + 1, m * 10 + (ch - 48), fc + 1) else (m, fc, i)
+                        } else (m, fc, i)
+                    };
+                    if (fp == endPos) {
+                        let f =
+                            if (fCnt == 0) intToFloat(acc)
+                            else if (fCnt == 1) intToFloat(fMant) / 10.0
+                            else if (fCnt == 2) intToFloat(fMant) / 100.0
+                            else if (fCnt == 3) intToFloat(fMant) / 1000.0
+                            else parseFloatRange(src, start, endPos);
+                        emitFloat(b, kOff, kLen, kArena, f)
+                    } else if (immBytesGet(src, fp) == 101 || immBytesGet(src, fp) == 69) {
+                        let ep0 = fp + 1;
+                        let ep1 = if (ep0 < endPos && (immBytesGet(src, ep0) == 43 || immBytesGet(src, ep0) == 45)) ep0 + 1 else ep0;
+                        let validExp = ep1 < endPos && for (i = ep1) {
+                            if (i < endPos) { if (isAsciiDigit(immBytesGet(src, i))) continue(i + 1) else false } else true
+                        };
+                        if (validExp) emitFloat(b, kOff, kLen, kArena, parseFloatRange(src, start, endPos))
+                        else emitStr(b, kOff, kLen, kArena, start, len, false)
+                    } else emitStr(b, kOff, kLen, kArena, start, len, false)
+                } else if (immBytesGet(src, p) == 101 || immBytesGet(src, p) == 69) {
+                    let ep0 = p + 1;
+                    let ep1 = if (ep0 < endPos && (immBytesGet(src, ep0) == 43 || immBytesGet(src, ep0) == 45)) ep0 + 1 else ep0;
+                    let validExp = ep1 < endPos && for (i = ep1) {
+                        if (i < endPos) { if (isAsciiDigit(immBytesGet(src, i))) continue(i + 1) else false } else true
+                    };
+                    if (validExp) emitFloat(b, kOff, kLen, kArena, parseFloatRange(src, start, endPos))
+                    else emitStr(b, kOff, kLen, kArena, start, len, false)
+                } else emitStr(b, kOff, kLen, kArena, start, len, false)
+            }
+        } else if (c0 == 116 || c0 == 84) {
+            if (len == 4 && (sliceEqStrAt(src, start, 4, "true") || sliceEqStrAt(src, start, 4, "True") || sliceEqStrAt(src, start, 4, "TRUE"))) {
+                emitBool(b, kOff, kLen, kArena, true)
+            } else emitStr(b, kOff, kLen, kArena, start, len, false)
+        } else if (c0 == 102 || c0 == 70) {
+            if (len == 5 && (sliceEqStrAt(src, start, 5, "false") || sliceEqStrAt(src, start, 5, "False") || sliceEqStrAt(src, start, 5, "FALSE"))) {
+                emitBool(b, kOff, kLen, kArena, false)
+            } else emitStr(b, kOff, kLen, kArena, start, len, false)
+        } else if (c0 == 126 && len == 1) emitNull(b, kOff, kLen, kArena)
+        else if (c0 == 110 || c0 == 78) {
+            if (len == 4 && (sliceEqStrAt(src, start, 4, "null") || sliceEqStrAt(src, start, 4, "Null") || sliceEqStrAt(src, start, 4, "NULL"))) {
+                emitNull(b, kOff, kLen, kArena)
+            } else emitStr(b, kOff, kLen, kArena, start, len, false)
+        } else if (c0 == 45 || c0 == 43) {
+            if (len == 5 && (sliceEqStrAt(src, start, 5, "+.inf") || sliceEqStrAt(src, start, 5, "+.Inf") || sliceEqStrAt(src, start, 5, "+.INF"))) {
+                emitFloat(b, kOff, kLen, kArena, 1.0 / 0.0)
+            } else if (len == 5 && (sliceEqStrAt(src, start, 5, "-.inf") || sliceEqStrAt(src, start, 5, "-.Inf") || sliceEqStrAt(src, start, 5, "-.INF"))) {
+                emitFloat(b, kOff, kLen, kArena, -1.0 / 0.0)
+            } else if (len >= 2 && (isAsciiDigit(immBytesGet(src, start + 1)) || immBytesGet(src, start + 1) == 46)) {
+                let neg = c0 == 45;
+                let (acc, p) = for (i = start + 1, v = 0) {
+                    if (i < endPos) {
+                        let ch = immBytesGet(src, i);
+                        if (isAsciiDigit(ch)) continue(i + 1, v * 10 + (ch - 48)) else (v, i)
+                    } else (v, i)
+                };
+                if (p == endPos && p > start + 1) emitInt(b, kOff, kLen, kArena, if (neg) -acc else acc)
+                else if (p < endPos && (immBytesGet(src, p) == 46 || immBytesGet(src, p) == 101 || immBytesGet(src, p) == 69)) {
+                    let ok = for (i = p) {
+                        if (i < endPos) {
+                            let ch = immBytesGet(src, i);
+                            if (isAsciiDigit(ch) || ch == 46 || ch == 101 || ch == 69 || ch == 43 || ch == 45) continue(i + 1)
+                            else false
+                        } else true
+                    };
+                    if (ok) emitFloat(b, kOff, kLen, kArena, parseFloatRange(src, start, endPos))
+                    else emitStr(b, kOff, kLen, kArena, start, len, false)
+                } else emitStr(b, kOff, kLen, kArena, start, len, false)
+            } else emitStr(b, kOff, kLen, kArena, start, len, false)
+        } else if (c0 == 46) {
+            if (len == 4 && (sliceEqStrAt(src, start, 4, ".inf") || sliceEqStrAt(src, start, 4, ".Inf") || sliceEqStrAt(src, start, 4, ".INF"))) {
+                emitFloat(b, kOff, kLen, kArena, 1.0 / 0.0)
+            } else if (len == 4 && (sliceEqStrAt(src, start, 4, ".nan") || sliceEqStrAt(src, start, 4, ".NaN") || sliceEqStrAt(src, start, 4, ".NAN"))) {
+                emitFloat(b, kOff, kLen, kArena, 0.0 / 0.0)
+            } else if (len >= 2 && isAsciiDigit(immBytesGet(src, start + 1))) {
+                let ok = for (i = start + 1) {
+                    if (i < endPos) {
+                        let ch = immBytesGet(src, i);
+                        if (isAsciiDigit(ch) || ch == 101 || ch == 69 || ch == 43 || ch == 45) continue(i + 1)
+                        else false
+                    } else true
+                };
+                if (ok) emitFloat(b, kOff, kLen, kArena, parseFloatRange(src, start, endPos))
+                else emitStr(b, kOff, kLen, kArena, start, len, false)
+            } else emitStr(b, kOff, kLen, kArena, start, len, false)
+        } else emitStr(b, kOff, kLen, kArena, start, len, false)
+    }
+}
+
+// ── Node Properties (&anchor / !tag) & Flow Collections (Zero-Alloc) ─────────
+
+def isFlowIndic(b: Int): Bool =
+    b == 44 || b == 91 || b == 93 || b == 123 || b == 125
+
+def isPropStop(b: Int): Bool =
+    b < 0 || b == 32 || b == 9 || b == 10 || b == 13 || isFlowIndic(b)
+
+// Fast property scan (zero allocation when no '&' or '!' present!)
+// Returns (ancOff, ancLen, forceStr, nextPos)
+def scanPropsAt(src: ImmBytes, n: Int, p0: Int): (Int, Int, Bool, Int) = {
+    let p = skipHorizWsAt(src, n, p0);
+    if (p >= n || (immBytesGet(src, p) != 38 && immBytesGet(src, p) != 33)) (0, 0, false, p)
+    else for (cur = p, ao = 0, al = 0, fstr = false) {
+        let q = skipHorizWsAt(src, n, cur);
+        if (q >= n) (ao, al, fstr, q)
+        else {
+            let ch = immBytesGet(src, q);
+            if (ch == 38) {
+                let endP = for (i = q + 1) {
+                    if (i < n && !isPropStop(immBytesGet(src, i))) continue(i + 1) else i
+                };
+                continue(endP, q + 1, endP - (q + 1), fstr)
+            } else if (ch == 33) {
+                let endP = for (i = q + 1) {
+                    if (i < n && !isPropStop(immBytesGet(src, i))) continue(i + 1) else i
+                };
+                let tlen = endP - (q + 1);
+                let isStr = sliceEqStrAt(src, q + 1, tlen, "!str") || sliceEqStrAt(src, q + 1, tlen, "tag:yaml.org,2002:str");
+                continue(endP, ao, al, fstr || isStr)
+            } else (ao, al, fstr, q)
+        }
+    }
+}
+
+def recordAnchorAt(src: ImmBytes, anchors: Map String Int, ancOff: Int, ancLen: Int, nodeId: Int): Void =
+    if (ancLen > 0) mapInsert(anchors, immBytesSliceToString(src, ancOff, ancLen), nodeId) else ()
+
+def scanFlowScalarEnd(src: ImmBytes, n: Int, p0: Int): (Int, Int) = {
+    let rawEnd = for (p = p0) {
+        if (p < n) {
+            let ch = immBytesGet(src, p);
+            if (isFlowIndic(ch) || ch == 10 || ch == 13) p
+            else if (ch == 58 && (p + 1 >= n || { let nxt = immBytesGet(src, p + 1); nxt == 32 || nxt == 9 || nxt == 10 || nxt == 13 || isFlowIndic(nxt) })) p
+            else if (ch == 35 && p > p0 && isHorizWs(immBytesGet(src, p - 1))) p
+            else continue(p + 1)
+        } else n
+    };
+    let trimEnd = for (e = rawEnd) {
+        if (e > p0 && isHorizWs(immBytesGet(src, e - 1))) continue(e - 1) else e
+    };
+    (trimEnd, rawEnd)
+}
+
+def findPlainColonPos(src: ImmBytes, n: Int, p0: Int): Int =
+    for (p = p0) {
+        if (p < n) {
+            let byte = immBytesGet(src, p);
+            if (byte == 10 || byte == 13) -1
+            else if (byte == 58 && isSepOrEnd(src, n, p + 1)) p
+            else if (byte == 35 && p > p0 && isHorizWs(immBytesGet(src, p - 1))) -1
+            else continue(p + 1)
+        } else -1
+    }
+
+def trimTrailingWs(src: ImmBytes, p0: Int, endPos: Int): Int =
+    for (e = endPos) {
+        if (e > p0 && isHorizWs(immBytesGet(src, e - 1))) continue(e - 1) else e
+    }
+
+def parseFlowValueAt(b: TapeBuilder, anchors: Map String Int, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool): (Int, Int) = {
+    let p1 = skipFlowWsAt(src, n, p0);
+    if (p1 >= n) (-1, -1)
+    else {
+        let c1 = immBytesGet(src, p1);
+        let (ancOff, ancLen, forceStr, p) =
+            if (c1 == 38 || c1 == 33) {
+                let (ao, al, fs, p2) = scanPropsAt(src, n, p1);
+                (ao, al, fs, skipFlowWsAt(src, n, p2))
+            } else (0, 0, false, p1);
+        if (p >= n) (-1, -1)
+        else {
+            let ch = immBytesGet(src, p);
+            if (ch == 91) parseFlowSeqAt(b, anchors, src, n, p + 1, kOff, kLen, kArena, ancOff, ancLen)
+            else if (ch == 123) parseFlowMapAt(b, anchors, src, n, p + 1, kOff, kLen, kArena, ancOff, ancLen)
+            else if (ch == 34) {
+                let (so, sl, sa, np) = parseDqAt(b, src, n, p + 1);
+                if (np < 0) (-1, -1)
+                else {
+                    let id = emitStr(b, kOff, kLen, kArena, so, sl, sa);
+                    recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                    (id, np)
+                }
+            } else if (ch == 39) {
+                let (so, sl, sa, np) = parseSqAt(b, src, n, p + 1);
+                if (np < 0) (-1, -1)
+                else {
+                    let id = emitStr(b, kOff, kLen, kArena, so, sl, sa);
+                    recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                    (id, np)
+                }
+            } else if (ch == 42) {
+                let endP = for (i = p + 1) {
+                    if (i < n && !isPropStop(immBytesGet(src, i))) continue(i + 1) else i
+                };
+                let name = immBytesSliceToString(src, p + 1, endP - (p + 1));
+                match mapGet(anchors, name) {
+                    Some(target) -> (emitAlias(b, kOff, kLen, kArena, target), endP),
+                    None -> (-1, -1),
+                }
+            } else {
+                let (trimEnd, rawEnd) = scanFlowScalarEnd(src, n, p);
+                let id = emitPlainScalarAt(b, src, kOff, kLen, kArena, p, trimEnd, forceStr);
+                recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                (id, rawEnd)
+            }
+        }
+    }
+}
+
+def parseFlowSeqAt(b: TapeBuilder, anchors: Map String Int, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool, ancOff: Int, ancLen: Int): (Int, Int) = {
+    let arrId = beginArray(b, kOff, kLen, kArena);
+    recordAnchorAt(src, anchors, ancOff, ancLen, arrId);
+    let p1 = skipFlowWsAt(src, n, p0);
+    if (p1 >= n) (-1, -1)
+    else if (immBytesGet(src, p1) == 93) {
+        endArray(b, arrId);
+        (arrId, p1 + 1)
+    } else {
+        let pEnd = for (p = p1) {
+            let (_, pAfter) = parseFlowValueAt(b, anchors, src, n, p, 0, 0, false);
+            if (pAfter < 0) -1
+            else {
+                let pWs = skipFlowWsAt(src, n, pAfter);
+                if (pWs >= n) -1
+                else {
+                    let ch = immBytesGet(src, pWs);
+                    if (ch == 44) {
+                        let pNext = skipFlowWsAt(src, n, pWs + 1);
+                        if (pNext >= n) -1
+                        else if (immBytesGet(src, pNext) == 93) pNext + 1
+                        else continue(pNext)
+                    } else if (ch == 93) pWs + 1
+                    else -1
+                }
+            }
+        };
+        if (pEnd < 0) (-1, -1)
+        else {
+            endArray(b, arrId);
+            (arrId, pEnd)
+        }
+    }
+}
+
+def parseFlowMapAt(b: TapeBuilder, anchors: Map String Int, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool, ancOff: Int, ancLen: Int): (Int, Int) = {
+    let tblId = beginTable(b, kOff, kLen, kArena);
+    recordAnchorAt(src, anchors, ancOff, ancLen, tblId);
+    let p1 = skipFlowWsAt(src, n, p0);
+    if (p1 >= n) (-1, -1)
+    else if (immBytesGet(src, p1) == 125) {
+        endTable(b, tblId);
+        (tblId, p1 + 1)
+    } else {
+        let pEnd = for (p = p1) {
+            let pKey = skipFlowWsAt(src, n, p);
+            if (pKey >= n) -1
+            else {
+                let kc = immBytesGet(src, pKey);
+                let (ko, kl, ka, pAfterKey) =
+                    if (kc == 34) parseDqAt(b, src, n, pKey + 1)
+                    else if (kc == 39) parseSqAt(b, src, n, pKey + 1)
+                    else {
+                        let (te, re) = scanFlowScalarEnd(src, n, pKey);
+                        (pKey, te - pKey, false, re)
+                    };
+                if (pAfterKey < 0) -1
+                else {
+                    let pCol = skipFlowWsAt(src, n, pAfterKey);
+                    let pAfterVal =
+                        if (pCol < n && immBytesGet(src, pCol) == 58) {
+                            let pV = skipFlowWsAt(src, n, pCol + 1);
+                            if (pV < n && (immBytesGet(src, pV) == 44 || immBytesGet(src, pV) == 125)) {
+                                let _ = emitNull(b, ko, kl, ka);
+                                pV
+                            } else {
+                                let (_, np) = parseFlowValueAt(b, anchors, src, n, pV, ko, kl, ka);
+                                np
+                            }
+                        } else {
+                            let _ = emitNull(b, ko, kl, ka);
+                            pCol
+                        };
+                    if (pAfterVal < 0) -1
+                    else {
+                        let pWs = skipFlowWsAt(src, n, pAfterVal);
+                        if (pWs >= n) -1
+                        else {
+                            let ch = immBytesGet(src, pWs);
+                            if (ch == 44) {
+                                let pNext = skipFlowWsAt(src, n, pWs + 1);
+                                if (pNext >= n) -1
+                                else if (immBytesGet(src, pNext) == 125) pNext + 1
+                                else continue(pNext)
+                            } else if (ch == 125) pWs + 1
+                            else -1
+                        }
+                    }
+                }
+            }
+        };
+        if (pEnd < 0) (-1, -1)
+        else {
+            endTable(b, tblId);
+            (tblId, pEnd)
+        }
+    }
+}
+
+// ── Block Key Detection & Block Sequence / Mapping Parsers (Zero Alloc) ──────
+
+// Returns (kOff, kLen, kArena, afterColonPos); afterColonPos < 0 if NOT a mapping key
+def tryScanBlockMapKey(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int): (Int, Int, Bool, Int) =
+    if (p0 >= n) (0, 0, false, -1)
+    else {
+        let ch = immBytesGet(src, p0);
+        if (ch == 34) {
+            let (so, sl, sa, p1) = parseDqAt(b, src, n, p0 + 1);
+            if (p1 < 0) (0, 0, false, -1)
+            else {
+                let p2 = skipHorizWsAt(src, n, p1);
+                if (p2 < n && immBytesGet(src, p2) == 58 && isSepOrEnd(src, n, p2 + 1)) (so, sl, sa, p2 + 1)
+                else (0, 0, false, -1)
+            }
+        } else if (ch == 39) {
+            let (so, sl, sa, p1) = parseSqAt(b, src, n, p0 + 1);
+            if (p1 < 0) (0, 0, false, -1)
+            else {
+                let p2 = skipHorizWsAt(src, n, p1);
+                if (p2 < n && immBytesGet(src, p2) == 58 && isSepOrEnd(src, n, p2 + 1)) (so, sl, sa, p2 + 1)
+                else (0, 0, false, -1)
+            }
+        } else if ((ch == 45 && isSepOrEnd(src, n, p0 + 1))
+            || ch == 91 || ch == 123 || ch == 124 || ch == 62 || ch == 38 || ch == 42 || ch == 33) {
+            (0, 0, false, -1)
+        } else {
+            let colonPos = for (p = p0) {
+                if (p < n) {
+                    let byte = immBytesGet(src, p);
+                    if (byte == 10 || byte == 13) -1
+                    else if (byte == 58 && isSepOrEnd(src, n, p + 1)) p
+                    else if (byte == 35 && p > p0 && isHorizWs(immBytesGet(src, p - 1))) -1
+                    else continue(p + 1)
+                } else -1
+            };
+            if (colonPos < 0) (0, 0, false, -1)
+            else {
+                let trimEnd = for (e = colonPos) {
+                    if (e > p0 && isHorizWs(immBytesGet(src, e - 1))) continue(e - 1) else e
+                };
+                (p0, trimEnd - p0, false, colonPos + 1)
+            }
+        }
+    }
+
+def isSeqDashAt(src: ImmBytes, n: Int, p: Int): Bool =
+    p < n && immBytesGet(src, p) == 45 && isSepOrEnd(src, n, p + 1)
+
+def handleMergeAt(b: TapeBuilder, anchors: Map String Int, src: ImmBytes, n: Int, pAfterColon: Int): Int = {
+    let p = skipHorizWsAt(src, n, pAfterColon);
+    if (p >= n) n
+    else {
+        let ch = immBytesGet(src, p);
+        if (ch == 42) {
+            let endP = for (i = p + 1) {
+                if (i < n && !isPropStop(immBytesGet(src, i))) continue(i + 1) else i
+            };
+            let name = immBytesSliceToString(src, p + 1, endP - (p + 1));
+            match mapGet(anchors, name) {
+                Some(target) -> { mergeTableInto(b, target); skipNextLineAt(src, n, endP) },
+                None -> -1,
+            }
+        } else if (ch == 91) {
+            let pEnd = for (cur = skipFlowWsAt(src, n, p + 1)) {
+                if (cur >= n) -1
+                else if (immBytesGet(src, cur) == 93) cur + 1
+                else if (immBytesGet(src, cur) == 42) {
+                    let endP = for (i = cur + 1) {
+                        if (i < n && !isPropStop(immBytesGet(src, i))) continue(i + 1) else i
+                    };
+                    let name = immBytesSliceToString(src, cur + 1, endP - (cur + 1));
+                    match mapGet(anchors, name) {
+                        Some(target) -> {
+                            mergeTableInto(b, target);
+                            let p3 = skipFlowWsAt(src, n, endP);
+                            if (p3 < n && immBytesGet(src, p3) == 44) continue(skipFlowWsAt(src, n, p3 + 1))
+                            else if (p3 < n && immBytesGet(src, p3) == 93) p3 + 1
+                            else -1
+                        },
+                        None -> -1,
+                    }
+                } else -1
+            };
+            if (pEnd < 0) -1 else skipNextLineAt(src, n, pEnd)
+        } else skipNextLineAt(src, n, p)
+    }
+}
+
+def parseInlineOrNestedAt(
+    b: TapeBuilder,
+    anchors: Map String Int,
+    src: ImmBytes,
+    n: Int,
+    kOff: Int,
+    kLen: Int,
+    kArena: Bool,
+    parentIndent: Int,
+    pAfterColon: Int
+): (Int, Int) = {
+    let p0 = skipHorizWsAt(src, n, pAfterColon);
+    let c0 = if (p0 < n) immBytesGet(src, p0) else -1;
+    // Ultra-fast plain scalar path when no property (&/!), quote, flow, or block indicator!
+    if (c0 >= 0 && c0 != 10 && c0 != 13 && c0 != 35 && c0 != 38 && c0 != 33
+        && c0 != 124 && c0 != 62 && c0 != 91 && c0 != 123 && c0 != 34 && c0 != 39 && c0 != 42) {
+        let (trimEnd, pNextLine) = scanYamlPlainAt(src, n, p0);
+        (emitPlainScalarAt(b, src, kOff, kLen, kArena, p0, trimEnd, false), pNextLine)
+    } else {
+        let (ancOff, ancLen, forceStr, p1) =
+            if (c0 == 38 || c0 == 33) scanPropsAt(src, n, p0)
+            else (0, 0, false, p0);
+        let p = skipHorizWsAt(src, n, p1);
+        let ch = if (p < n) immBytesGet(src, p) else -1;
+        if (ch < 0 || ch == 10 || ch == 13 || ch == 35) {
+            let pNl = skipNextLineAt(src, n, p);
+            let (np, ni) = nextContentLineAt(src, n, pNl);
+            if (ni == -2) (-1, -1)
+            else if (ni < 0) {
+                let id = emitNull(b, kOff, kLen, kArena);
+                recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                (id, pNl)
+            } else if (ni > parentIndent || (ni == parentIndent && isSeqDashAt(src, n, np))) {
+                parseBlockNodeAt(b, anchors, src, n, kOff, kLen, kArena, ancOff, ancLen, ni, np)
+            } else {
+                let id = emitNull(b, kOff, kLen, kArena);
+                recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                (id, pNl)
+            }
+        } else if (ch == 124 || ch == 62) {
+            let (so, sl, np) = parseBlockScalarAt(b, src, n, ch == 124, parentIndent, p + 1);
+            if (np < 0) (-1, -1)
+            else {
+                let id = emitStr(b, kOff, kLen, kArena, so, sl, true);
+                recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                (id, np)
+            }
+        } else if (ch == 91) {
+            let (id, np) = parseFlowSeqAt(b, anchors, src, n, p + 1, kOff, kLen, kArena, ancOff, ancLen);
+            if (np < 0) (-1, -1)
+            else {
+                let pLine = expectRestBlankOrComment(src, n, np);
+                if (pLine < 0) (-1, -1) else (id, pLine)
+            }
+        } else if (ch == 123) {
+            let (id, np) = parseFlowMapAt(b, anchors, src, n, p + 1, kOff, kLen, kArena, ancOff, ancLen);
+            if (np < 0) (-1, -1)
+            else {
+                let pLine = expectRestBlankOrComment(src, n, np);
+                if (pLine < 0) (-1, -1) else (id, pLine)
+            }
+        } else if (ch == 34) {
+            let (so, sl, sa, np) = parseDqAt(b, src, n, p + 1);
+            if (np < 0) (-1, -1)
+            else {
+                let pLine = expectRestBlankOrComment(src, n, np);
+                if (pLine < 0) (-1, -1)
+                else {
+                    let id = emitStr(b, kOff, kLen, kArena, so, sl, sa);
+                    recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                    (id, pLine)
+                }
+            }
+        } else if (ch == 39) {
+            let (so, sl, sa, np) = parseSqAt(b, src, n, p + 1);
+            if (np < 0) (-1, -1)
+            else {
+                let pLine = expectRestBlankOrComment(src, n, np);
+                if (pLine < 0) (-1, -1)
+                else {
+                    let id = emitStr(b, kOff, kLen, kArena, so, sl, sa);
+                    recordAnchorAt(src, anchors, ancOff, ancLen, id);
+                    (id, pLine)
+                }
+            }
+        } else if (ch == 42) {
+            let endP = for (i = p + 1) {
+                if (i < n && !isPropStop(immBytesGet(src, i))) continue(i + 1) else i
+            };
+            let pLine = expectRestBlankOrComment(src, n, endP);
+            if (pLine < 0) (-1, -1)
+            else {
+                let name = immBytesSliceToString(src, p + 1, endP - (p + 1));
+                match mapGet(anchors, name) {
+                    Some(target) -> (emitAlias(b, kOff, kLen, kArena, target), pLine),
+                    None -> (-1, -1),
+                }
+            }
+        } else {
+            let (trimEnd, pNextLine) = scanYamlPlainAt(src, n, p);
+            let id = emitPlainScalarAt(b, src, kOff, kLen, kArena, p, trimEnd, forceStr);
+            recordAnchorAt(src, anchors, ancOff, ancLen, id);
+            (id, pNextLine)
+        }
+    }
+}
+
+def parseBlockMapAt(
+    b: TapeBuilder,
+    anchors: Map String Int,
+    src: ImmBytes,
+    n: Int,
+    kOff: Int,
+    kLen: Int,
+    kArena: Bool,
+    ancOff: Int,
+    ancLen: Int,
+    mapIndent: Int,
+    firstKOff: Int,
+    firstKLen: Int,
+    firstKArena: Bool,
+    firstAfterColon: Int
+): (Int, Int) = {
+    let tblId = beginTable(b, kOff, kLen, kArena);
+    recordAnchorAt(src, anchors, ancOff, ancLen, tblId);
+    let pAfterFirst =
+        if (!firstKArena && firstKLen == 2 && sliceEqStrAt(src, firstKOff, 2, "<<")) {
+            handleMergeAt(b, anchors, src, n, firstAfterColon)
+        } else {
+            let (_, np) = parseInlineOrNestedAt(b, anchors, src, n, firstKOff, firstKLen, firstKArena, mapIndent, firstAfterColon);
+            np
+        };
+    if (pAfterFirst < 0) (-1, -1)
+    else {
+        let pEnd = for (p = pAfterFirst) {
+            let (lp, li) = nextContentLineAt(src, n, p);
+            if (li == -2) -1
+            else if (li < 0 || li < mapIndent) p
+            else if (li > mapIndent) -1
+            else {
+                let ch = immBytesGet(src, lp);
+                if (ch != 34 && ch != 39 && ch != 45 && ch != 91 && ch != 123 && ch != 124 && ch != 62 && ch != 38 && ch != 42 && ch != 33) {
+                    let colonPos = findPlainColonPos(src, n, lp);
+                    if (colonPos < 0) p
+                    else {
+                        let kLen = trimTrailingWs(src, lp, colonPos) - lp;
+                        if (kLen == 2 && sliceEqStrAt(src, lp, 2, "<<")) {
+                            let np = handleMergeAt(b, anchors, src, n, colonPos + 1);
+                            if (np < 0) -1 else continue(np)
+                        } else {
+                            let (_, np) = parseInlineOrNestedAt(b, anchors, src, n, lp, kLen, false, mapIndent, colonPos + 1);
+                            if (np < 0) -1 else continue(np)
+                        }
+                    }
+                } else {
+                    let (ko, kl, ka, pCol) = tryScanBlockMapKey(b, src, n, lp);
+                    if (pCol < 0) p
+                    else if (!ka && kl == 2 && sliceEqStrAt(src, ko, 2, "<<")) {
+                        let np = handleMergeAt(b, anchors, src, n, pCol);
+                        if (np < 0) -1 else continue(np)
+                    } else {
+                        let (_, np) = parseInlineOrNestedAt(b, anchors, src, n, ko, kl, ka, mapIndent, pCol);
+                        if (np < 0) -1 else continue(np)
+                    }
+                }
+            }
+        };
+        if (pEnd < 0) (-1, -1)
+        else {
+            endTable(b, tblId);
+            (tblId, pEnd)
+        }
+    }
+}
+
+def parseBlockSeqAt(
+    b: TapeBuilder,
+    anchors: Map String Int,
+    src: ImmBytes,
+    n: Int,
+    kOff: Int,
+    kLen: Int,
+    kArena: Bool,
+    ancOff: Int,
+    ancLen: Int,
+    seqIndent: Int,
+    pFirstLine: Int
+): (Int, Int) = {
+    let (arrId, arrHandle) = beginIndexedArray(b, kOff, kLen, kArena);
+    recordAnchorAt(src, anchors, ancOff, ancLen, arrId);
+    let pEnd = for (p = pFirstLine, first = true) {
+        let dashPos =
+            if (first) p
+            else {
+                let (lp, li) = nextContentLineAt(src, n, p);
+                if (li == -2) -2
+                else if (li == seqIndent && isSeqDashAt(src, n, lp)) lp
+                else -1
+            };
+        if (dashPos == -2) -1
+        else if (dashPos < 0) p
+        else {
+            let afterDash = dashPos + 1;
+            let afterSp = for (i = afterDash) {
+                if (i < n && immBytesGet(src, i) == 32) continue(i + 1) else i
+            };
+            let itemIndent = seqIndent + 1 + (afterSp - afterDash);
+            let ch = if (afterSp < n) immBytesGet(src, afterSp) else -1;
+            let (elemId, pNext) =
+                if (ch < 0 || ch == 10 || ch == 13 || ch == 35) {
+                    let pNl = skipNextLineAt(src, n, afterSp);
+                    let (np, ni) = nextContentLineAt(src, n, pNl);
+                    if (ni == -2) (-1, -1)
+                    else if (ni > seqIndent) parseBlockNodeAt(b, anchors, src, n, 0, 0, false, 0, 0, ni, np)
+                    else (emitNull(b, 0, 0, false), pNl)
+                } else if (isSeqDashAt(src, n, afterSp)) {
+                    parseBlockSeqAt(b, anchors, src, n, 0, 0, false, 0, 0, itemIndent, afterSp)
+                } else {
+                    let (ko, kl, ka, pCol) = tryScanBlockMapKey(b, src, n, afterSp);
+                    if (pCol >= 0) {
+                        parseBlockMapAt(b, anchors, src, n, 0, 0, false, 0, 0, itemIndent, ko, kl, ka, pCol)
+                    } else {
+                        parseInlineOrNestedAt(b, anchors, src, n, 0, 0, false, seqIndent, afterSp)
+                    }
+                };
+            if (pNext < 0) -1
+            else {
+                pushIndexedElem(b, arrHandle, elemId);
+                continue(pNext, false)
+            }
+        }
+    };
+    if (pEnd < 0) (-1, -1)
+    else {
+        endIndexedArray(b, arrHandle);
+        (arrId, pEnd)
+    }
+}
+
+def parseBlockNodeAt(
+    b: TapeBuilder,
+    anchors: Map String Int,
+    src: ImmBytes,
+    n: Int,
+    kOff: Int,
+    kLen: Int,
+    kArena: Bool,
+    ancOff: Int,
+    ancLen: Int,
+    indent: Int,
+    p0: Int
+): (Int, Int) =
+    if (isSeqDashAt(src, n, p0)) {
+        parseBlockSeqAt(b, anchors, src, n, kOff, kLen, kArena, ancOff, ancLen, indent, p0)
+    } else {
+        let (ko, kl, ka, pCol) = tryScanBlockMapKey(b, src, n, p0);
+        if (pCol >= 0) {
+            parseBlockMapAt(b, anchors, src, n, kOff, kLen, kArena, ancOff, ancLen, indent, ko, kl, ka, pCol)
+        } else {
+            let (a2Off, a2Len, forceStr, p) = scanPropsAt(src, n, p0);
+            let effOff = if (a2Len > 0) a2Off else ancOff;
+            let effLen = if (a2Len > 0) a2Len else ancLen;
+            let ch = if (p < n) immBytesGet(src, p) else -1;
+            if (ch == 91) {
+                let (id, np) = parseFlowSeqAt(b, anchors, src, n, p + 1, kOff, kLen, kArena, effOff, effLen);
+                if (np < 0) (-1, -1)
+                else {
+                    let pLine = expectRestBlankOrComment(src, n, np);
+                    if (pLine < 0) (-1, -1) else (id, pLine)
+                }
+            } else if (ch == 123) {
+                let (id, np) = parseFlowMapAt(b, anchors, src, n, p + 1, kOff, kLen, kArena, effOff, effLen);
+                if (np < 0) (-1, -1)
+                else {
+                    let pLine = expectRestBlankOrComment(src, n, np);
+                    if (pLine < 0) (-1, -1) else (id, pLine)
+                }
+            } else if (ch == 124 || ch == 62) {
+                let (so, sl, np) = parseBlockScalarAt(b, src, n, ch == 124, indent - 1, p + 1);
+                if (np < 0) (-1, -1)
+                else {
+                    let id = emitStr(b, kOff, kLen, kArena, so, sl, true);
+                    recordAnchorAt(src, anchors, effOff, effLen, id);
+                    (id, np)
+                }
+            } else if (ch == 34) {
+                let (so, sl, sa, np) = parseDqAt(b, src, n, p + 1);
+                if (np < 0) (-1, -1)
+                else {
+                    let pLine = expectRestBlankOrComment(src, n, np);
+                    if (pLine < 0) (-1, -1)
+                    else {
+                        let id = emitStr(b, kOff, kLen, kArena, so, sl, sa);
+                        recordAnchorAt(src, anchors, effOff, effLen, id);
+                        (id, pLine)
+                    }
+                }
+            } else if (ch == 39) {
+                let (so, sl, sa, np) = parseSqAt(b, src, n, p + 1);
+                if (np < 0) (-1, -1)
+                else {
+                    let pLine = expectRestBlankOrComment(src, n, np);
+                    if (pLine < 0) (-1, -1)
+                    else {
+                        let id = emitStr(b, kOff, kLen, kArena, so, sl, sa);
+                        recordAnchorAt(src, anchors, effOff, effLen, id);
+                        (id, pLine)
+                    }
+                }
+            } else {
+                let (trimEnd, pNext) = scanYamlPlainAt(src, n, p);
+                let id = emitPlainScalarAt(b, src, kOff, kLen, kArena, p, trimEnd, forceStr);
+                recordAnchorAt(src, anchors, effOff, effLen, id);
+                (id, pNext)
+            }
+        }
+    }
+
+/// Parse zero-copy `ImmBytes` as YAML 1.2 (Core Schema) into a compact 8-byte `YamlDoc`.
+pub def parseDoc(src: ImmBytes): YamlDoc / Fail String = {
+    let n = immBytesLen(src);
+    let b = builderNew(src);
+    let pStart =
+        if (n >= 3 && immBytesGet(src, 0) == 239 && immBytesGet(src, 1) == 187 && immBytesGet(src, 2) == 191) 3
+        else 0;
+    let (lp, li) = nextContentLineAt(src, n, pStart);
+    if (li == -2) Fail.fail(f"illegal tab in YAML indentation at byte {lp}")
+    else if (li < 0) {
+        let _ = emitNull(b, 0, 0, false);
+        finishDoc(b)
+    } else {
+        let anchors: Map String Int = mapNew();
+        let (_, pEnd) = parseBlockNodeAt(b, anchors, src, n, 0, 0, false, 0, 0, li, lp);
+        if (pEnd < 0) Fail.fail("invalid YAML 1.2 document")
+        else {
+            let (tp, ti) = nextContentLineAt(src, n, pEnd);
+            if (ti == -2) Fail.fail(f"illegal tab in YAML indentation at byte {tp}")
+            else if (ti >= 0) Fail.fail(f"unexpected trailing YAML content at byte {tp}")
+            else finishDoc(b)
+        }
+    }
+}
+
+/// Parse a `String` as YAML 1.2 (Core Schema) into a `Result YamlDoc String`.
+pub def parseDocStr(raw: String): Result YamlDoc String =
+    runFail(() -> parseDoc(immBytesFromString(raw)))

@@ -84,6 +84,9 @@ jobs:
           sidra test
           sidra test --release
           SIDRA_GC_HEAP_WORDS=4096 sidra test
+          echo "==> Checking yaml_test_decoder build..."
+          sidra build tools/yaml_test_decoder.sdr -O2 -o /tmp/yaml_test_decoder
+          test "$(printf 'a: [1, 2]\nb: true\n' | /tmp/yaml_test_decoder)" = '{"a":[1,2],"b":true}'
           TMP_SMOKE="$(mktemp -d)"
           mkdir -p "$TMP_SMOKE/src"
           cat > "$TMP_SMOKE/sidra.toml" << EOF

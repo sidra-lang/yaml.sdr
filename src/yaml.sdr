@@ -16,6 +16,15 @@ pub use yaml.emit.{
     EmitOptions, defaultEmitOptions,
     stringify, stringifyWith, stringifyAll, toYaml, toYamlWith
 }
+pub use yaml.doc.{parseDoc, parseDocStr}
+pub use yaml.doc_tape.{
+    YamlDoc, NodeKind, KNull, KBool, KInt, KFloat, KStr, KArray, KTable,
+    QueryOut, ChildVisit, runQueryOut,
+    nodeKindOf, nodeKeyStr, nodeIntVal, nodeBoolVal, nodeFloatVal, nodeFloatBits, nodeStrVal,
+    forEachTableChild, forEachArrayChild,
+    resolvePath, emitNodeStr, emitPathStr,
+    getPathStr, getPathInt, getPathFloat, getPathBool, getPathLen
+}
 
 /// Parse a single YAML 1.2 document with an explicit `source` name, returning a structured `parsec.ParseError`.
 pub def parseNamed(source: String, raw: String): Result Value ParseError =
