@@ -1,7 +1,7 @@
 name = "yaml"
-version = "0.2.0"
+version = "0.3.0"
 src_dir = "src"
-tests = ["tests/spec.sdr"]
+tests = ["tests/spec.sdr", "tests/doc_spec.sdr"]
 benches = ["benches/bench_yaml.sdr"]
 
 [deps]

@@ -1,0 +1,139 @@
+// Standard JSON decoder CLI for official `yaml-test-suite` verification (`sidra-lang/yaml.sdr`)
+use sys.io.{readStdinAll, print, eprintLn}
+use sys.proc.exit
+use std.bytes.{immBytesFromString}
+use std.eff.{runFail}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.str.{intToStr, floatToStr}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt}
+use yaml.doc.{parseDoc}
+use yaml.doc_tape.{
+  YamlDoc, NodeKind, KNull, KBool, KInt, KFloat, KStr, KArray, KTable,
+  QueryOut, ChildVisit, runQueryOut,
+  nodeKindOf, nodeKeyStr, nodeIntVal, nodeBoolVal, nodeFloatVal, nodeFloatBits, nodeStrVal,
+  forEachTableChild, forEachArrayChild
+}
+
+def hexDigit(n: Int): Int = if (n < 10) 48 + n else 97 + (n - 10)
+
+def emitJsonStr(s: String): Void / QueryOut = {
+  QueryOut.byte(34);
+  let n = strLen(s);
+  let _ = for (i = 0) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      let _ = match b {
+        34 -> QueryOut.text("\\\""),
+        92 -> QueryOut.text("\\\\"),
+        8 -> QueryOut.text("\\b"),
+        12 -> QueryOut.text("\\f"),
+        10 -> QueryOut.text("\\n"),
+        13 -> QueryOut.text("\\r"),
+        9 -> QueryOut.text("\\t"),
+        _ ->
+          if (b < 32) {
+            QueryOut.text("\\u00");
+            QueryOut.byte(hexDigit((b >>> 4) & 15));
+            QueryOut.byte(hexDigit(b & 15))
+          } else QueryOut.byte(b),
+      };
+      continue(i + 1)
+    } else ()
+  };
+  QueryOut.byte(34)
+}
+
+def collectTableChildren(doc: YamlDoc, tblIdx: Int): Vec Int = {
+  let out: Vec Int = vecNew();
+  match forEachTableChild(doc, tblIdx) {
+    _ -> (),
+    effect ChildVisit.onChild(c) -> {
+      vecPush (out, c);
+      resume (())
+    },
+  };
+  out
+}
+
+def collectArrayChildren(doc: YamlDoc, arrIdx: Int): Vec Int = {
+  let out: Vec Int = vecNew();
+  match forEachArrayChild(doc, arrIdx) {
+    _ -> (),
+    effect ChildVisit.onChild(c) -> {
+      vecPush (out, c);
+      resume (())
+    },
+  };
+  out
+}
+
+def emitNode(doc: YamlDoc, idx: Int): Void / QueryOut = match nodeKindOf(doc, idx) {
+  KNull -> QueryOut.text("null"),
+  KBool -> QueryOut.text(if (nodeBoolVal(doc, idx)) "true" else "false"),
+  KInt -> QueryOut.text(intToStr(nodeIntVal(doc, idx))),
+  KFloat -> {
+    let bits = nodeFloatBits(doc, idx);
+    let absBits = bits & 9223372036854775807;
+    if (absBits >= 9218868437227405312) QueryOut.text("null")
+    else QueryOut.text(floatToStr(nodeFloatVal(doc, idx)))
+  },
+  KStr -> emitJsonStr(nodeStrVal(doc, idx)),
+  KArray -> {
+    QueryOut.byte(91);
+    let elems = collectArrayChildren(doc, idx);
+    let n = vecLen(elems);
+    let _ = for (i = 0) {
+      if (i < n) {
+        if (i > 0) QueryOut.byte(44);
+        emitNode(doc, vecAt(elems, i));
+        continue(i + 1)
+      } else ()
+    };
+    QueryOut.byte(93)
+  },
+  KTable -> {
+    QueryOut.byte(123);
+    let entries = collectTableChildren(doc, idx);
+    let n = vecLen(entries);
+    // Last-wins deduplication
+    let lastPos: Map String Int = mapNew();
+    let _ = for (i = 0) {
+      if (i < n) {
+        mapInsert(lastPos, nodeKeyStr(doc, vecAt(entries, i)), i);
+        continue(i + 1)
+      } else ()
+    };
+    let _ = for (i = 0, emitted = false) {
+      if (i < n) {
+        let ch = vecAt(entries, i);
+        let k = nodeKeyStr(doc, ch);
+        let keep = match mapGet(lastPos, k) {
+          Some(lp) -> lp == i,
+          None -> true,
+        };
+        if (keep) {
+          if (emitted) QueryOut.byte(44);
+          emitJsonStr(k);
+          QueryOut.byte(58);
+          emitNode(doc, ch);
+          continue(i + 1, true)
+        } else continue(i + 1, emitted)
+      } else ()
+    };
+    QueryOut.byte(125)
+  },
+}
+
+def main(): Void = match readStdinAll() {
+  Err(e) -> { eprintLn(e); exit(1) },
+  Ok(raw) -> match runFail(() -> parseDoc(immBytesFromString(raw))) {
+    Err(msg) -> { eprintLn(msg); exit(1) },
+    Ok(doc) -> {
+      let out = runQueryOut(() -> {
+        emitNode(doc, 0);
+        QueryOut.byte(10)
+      });
+      print(out)
+    },
+  },
+}
