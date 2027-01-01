@@ -1,8 +1,8 @@
 name = "yaml"
-version = "0.3.0"
+version = "0.3.1"
 src_dir = "src"
 tests = ["tests/spec.sdr", "tests/doc_spec.sdr"]
 benches = ["benches/bench_yaml.sdr"]
 
 [deps]
-parsec = { git = "github.com/sidra-lang/parsec.sdr", version = "0.4.3" }
+parsec = { git = "github.com/sidra-lang/parsec.sdr", version = "0.4.4" }

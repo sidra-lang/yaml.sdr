@@ -261,11 +261,11 @@ def insertTokAt(st: ScanState, idx: Int, kind: YamlTok, start: Int, end: Int): V
     vecPush(st.tokens, entry)
   } else {
     vecPush(st.tokens, vecGetOr(st.tokens, n - 1, dummyEntry()));
-    let i = cellNew(n - 1);
-    while (cellGet(i) > idx) {
-      let cur = cellGet(i);
-      vecSet(st.tokens, cur, vecGetOr(st.tokens, cur - 1, dummyEntry()));
-      cellSet(i, cur - 1)
+    for (cur = n - 1) {
+      if (cur > idx) {
+        vecSet(st.tokens, cur, vecGetOr(st.tokens, cur - 1, dummyEntry()));
+        continue(cur - 1)
+      } else ()
     };
     vecSet(st.tokens, idx, entry)
   }
@@ -276,13 +276,16 @@ def insertTokAt(st: ScanState, idx: Int, kind: YamlTok, start: Int, end: Int): V
 def unwindIndent(st: ScanState, targetCol: Int): Void =
   if (cellGet(st.flowLevel) > 0) ()
   else {
-    while (cellGet(st.indent) > targetCol) {
-      let p = cellGet(st.pos);
-      emitTok(st, TokBlockEnd, p, p);
-      match vecPop(st.indents) {
-        Some(prev) -> cellSet(st.indent, prev),
-        None -> cellSet(st.indent, -1),
-      }
+    for () {
+      if (cellGet(st.indent) > targetCol) {
+        let p = cellGet(st.pos);
+        emitTok(st, TokBlockEnd, p, p);
+        match vecPop(st.indents) {
+          Some(prev) -> cellSet(st.indent, prev),
+          None -> cellSet(st.indent, -1),
+        };
+        continue()
+      } else ()
     }
   }
 
@@ -301,37 +304,32 @@ def rollIndent(st: ScanState, col: Int, insertIdx: Int, kind: YamlTok, start: In
 
 def staleSimpleKeys(st: ScanState): Result Void ScanErr = {
   let n = vecLen(st.simpleKeys);
-  let i = cellNew(0);
   let curLine = cellGet(st.line);
   let curPos = cellGet(st.pos);
-  let err: Cell (Option ScanErr) = cellNew(None);
-  while (cellGet(i) < n && match cellGet(err) { None -> true, Some(_) -> false }) {
-    let idx = cellGet(i);
-    let sk = vecGetOr(st.simpleKeys, idx, emptySimpleKey());
-    if (sk.possible && (sk.line < curLine || curPos - sk.index > 1024)) {
-      if (sk.required) {
-        cellSet(err, Some(ScanErr {
-          start: sk.index,
-          end: sk.index + 1,
-          expected: "':' for mapping key",
-          hint: "simple keys cannot span multiple lines or exceed 1024 bytes",
-        }))
-      } else {
-        vecSet(st.simpleKeys, idx, SimpleKey {
-          possible: false,
-          required: false,
-          tokenNumber: sk.tokenNumber,
-          index: sk.index,
-          line: sk.line,
-          col: sk.col,
-        })
-      }
-    } else ();
-    cellSet(i, idx + 1)
-  };
-  match cellGet(err) {
-    Some(e) -> Err(e),
-    None -> Ok(()),
+  for (idx = 0) {
+    if (idx < n) {
+      let sk = vecGetOr(st.simpleKeys, idx, emptySimpleKey());
+      if (sk.possible && (sk.line < curLine || curPos - sk.index > 1024)) {
+        if (sk.required) {
+          Err(ScanErr {
+            start: sk.index,
+            end: sk.index + 1,
+            expected: "':' for mapping key",
+            hint: "simple keys cannot span multiple lines or exceed 1024 bytes",
+          })
+        } else {
+          vecSet(st.simpleKeys, idx, SimpleKey {
+            possible: false,
+            required: false,
+            tokenNumber: sk.tokenNumber,
+            index: sk.index,
+            line: sk.line,
+            col: sk.col,
+          });
+          continue(idx + 1)
+        }
+      } else continue(idx + 1)
+    } else Ok(())
   }
 }
 
@@ -416,72 +414,71 @@ def pushUtf8(b: StringBuf, cp: Int): Result Void ScanErr =
 
 // ---- Skip whitespace & comments ----
 
-def eatToNextToken(st: ScanState): Result Void ScanErr = {
-  let loop = cellNew(true);
-  let err: Cell (Option ScanErr) = cellNew(None);
-  while (cellGet(loop)) {
-    let skippedWs = cellNew(cellGet(st.col) == 0);
+def eatToNextToken(st: ScanState): Result Void ScanErr =
+  for () {
     // In block context, spaces advance indent; tabs are only valid after indentation
     // or in flow context.
-    while (peek(st) == 32 || (cellGet(st.flowLevel) > 0 && peek(st) == 9)) {
-      cellSet(skippedWs, true);
-      skipOne(st)
+    let sw1 = for (sw = cellGet(st.col) == 0) {
+      if (peek(st) == 32 || (cellGet(st.flowLevel) > 0 && peek(st) == 9)) {
+        skipOne(st);
+        continue(true)
+      } else sw
     };
     // Handle tab in block context: allowed if not starting a block collection token
     // (or after spaces when not indenting a block indicator).
-    if (peek(st) == 9 && cellGet(st.flowLevel) == 0) {
+    let tabRes = if (peek(st) == 9 && cellGet(st.flowLevel) == 0) {
       let tabPos = cellGet(st.pos);
       let savedSimple = cellGet(st.allowSimpleKey);
-      while (peek(st) == 9 || peek(st) == 32) {
-        cellSet(skippedWs, true);
-        skipOne(st)
+      let sw2 = for (sw = sw1) {
+        if (peek(st) == 9 || peek(st) == 32) {
+          skipOne(st);
+          continue(true)
+        } else sw
       };
       let nextB = peek(st);
       if (!isBreakByte(nextB) && !isEofByte(nextB) && nextB != 35) {
         // Tab as indentation before `- `, `? `, `: ` or a new block line
         if (savedSimple && (nextB == 45 || nextB == 63 || nextB == 58) && isBlankOrBreakOrEof(peekAt(st, 1))) {
-          cellSet(err, Some(ScanErr {
+          Err(ScanErr {
             start: tabPos,
             end: tabPos + 1,
             expected: "spaces for indentation",
             hint: "YAML forbids tab characters as block indentation",
-          }));
-          cellSet(loop, false)
+          })
+        } else Ok(sw2)
+      } else Ok(sw2)
+    } else Ok(sw1);
+
+    let skippedWs = tabRes?;
+    // Comment `#...` (must be at start of input/line or immediately preceded by whitespace)
+    let p = cellGet(st.pos);
+    let prevWs = p == 0 || isBlankOrBreakOrEof(strByteAt(st.src, p - 1));
+    if (peek(st) == 35 && (skippedWs || prevWs)) {
+      for () {
+        if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
+          skipOne(st);
+          continue()
         } else ()
-      } else ()
+      }
     } else ();
 
-    if (cellGet(loop)) {
-      // Comment `#...` (must be at start of input/line or immediately preceded by whitespace)
-      let p = cellGet(st.pos);
-      let prevWs = p == 0 || isBlankOrBreakOrEof(strByteAt(st.src, p - 1));
-      if (peek(st) == 35 && (cellGet(skippedWs) || prevWs)) {
-        while (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
-          skipOne(st)
-        }
+    if (skipLineBreak(st)) {
+      if (cellGet(st.flowLevel) == 0) {
+        cellSet(st.allowSimpleKey, true)
       } else ();
-
-      if (skipLineBreak(st)) {
-        if (cellGet(st.flowLevel) == 0) {
-          cellSet(st.allowSimpleKey, true)
-        } else ()
-      } else {
-        cellSet(loop, false)
-      }
-    } else ()
-  };
-  match cellGet(err) {
-    Some(e) -> Err(e),
-    None -> Ok(()),
+      continue()
+    } else Ok(())
   }
-}
 
 // ---- Directives (`%YAML`, `%TAG`) ----
 
 def scanDirectiveName(st: ScanState): Result String ScanErr = {
   let start = cellGet(st.pos);
-  while (isWordChar(peek(st))) {
-    skipOne(st)
+  for () {
+    if (isWordChar(peek(st))) {
+      skipOne(st);
+      continue()
+    } else ()
   };
   let end = cellGet(st.pos);
   if (end == start) {
@@ -495,16 +492,16 @@ def scanDirectiveName(st: ScanState): Result String ScanErr = {
 
 def scanYamlVersionNumber(st: ScanState): Result Int ScanErr = {
   let start = cellGet(st.pos);
-  let val = cellNew(0);
-  let digits = cellNew(0);
-  while (isDigit(peek(st)) && cellGet(digits) < 9) {
-    cellSet(val, cellGet(val) * 10 + (peek(st) - 48));
-    cellSet(digits, cellGet(digits) + 1);
-    skipOne(st)
+  let (val, digits) = for (v = 0, d = 0) {
+    if (isDigit(peek(st)) && d < 9) {
+      let b = peek(st);
+      skipOne(st);
+      continue(v * 10 + (b - 48), d + 1)
+    } else (v, d)
   };
-  if (cellGet(digits) == 0) {
+  if (digits == 0) {
     scanFail(start, start + 1, "version number", "expected digit in %YAML version")
-  } else Ok(cellGet(val))
+  } else Ok(val)
 }
 
 def scanTagHandle(st: ScanState, isDirective: Bool): Result String ScanErr = {
@@ -513,8 +510,11 @@ def scanTagHandle(st: ScanState, isDirective: Bool): Result String ScanErr = {
     scanFail(start, start + 1, "'!'", "tag handle must start with '!'")
   } else {
     skipOne(st);
-    while (isWordChar(peek(st))) {
-      skipOne(st)
+    for () {
+      if (isWordChar(peek(st))) {
+        skipOne(st);
+        continue()
+      } else ()
     };
     if (peek(st) == 33) {
       skipOne(st);
@@ -536,50 +536,45 @@ def scanTagHandle(st: ScanState, isDirective: Bool): Result String ScanErr = {
 def scanTagUri(st: ScanState, isDirective: Bool): Result String ScanErr = {
   let b = bufNew();
   let start = cellGet(st.pos);
-  let err: Cell (Option ScanErr) = cellNew(None);
-  while (
-    (if (isDirective) isUriChar(peek(st)) else isTagChar(peek(st)))
-    && match cellGet(err) { None -> true, Some(_) -> false }
-  ) {
+  for () {
     let c = peek(st);
-    if (c == 37) {
-      let p = cellGet(st.pos);
-      let h1 = peekAt(st, 1);
-      let h2 = peekAt(st, 2);
-      if (isHexDigit(h1) && isHexDigit(h2)) {
-        bufPushByte(b, hexVal(h1) * 16 + hexVal(h2));
-        skipOne(st);
-        skipOne(st);
-        skipOne(st)
+    if (if (isDirective) isUriChar(c) else isTagChar(c)) {
+      if (c == 37) {
+        let p = cellGet(st.pos);
+        let h1 = peekAt(st, 1);
+        let h2 = peekAt(st, 2);
+        if (isHexDigit(h1) && isHexDigit(h2)) {
+          bufPushByte(b, hexVal(h1) * 16 + hexVal(h2));
+          skipOne(st);
+          skipOne(st);
+          skipOne(st);
+          continue()
+        } else {
+          Err(ScanErr {
+            start: p,
+            end: p + 1,
+            expected: "URI percent-escape %XX",
+            hint: "invalid percent-encoding in tag URI",
+          })
+        }
       } else {
-        cellSet(err, Some(ScanErr {
-          start: p,
-          end: p + 1,
-          expected: "URI percent-escape %XX",
-          hint: "invalid percent-encoding in tag URI",
-        }))
+        bufPushByte(b, c);
+        skipOne(st);
+        continue()
       }
-    } else {
-      bufPushByte(b, c);
-      skipOne(st)
-    }
-  };
-  match cellGet(err) {
-    Some(e) -> Err(e),
-    None ->
-      if (isDirective && cellGet(st.pos) == start) {
-        scanFail(start, start + 1, "tag URI prefix", "expected URI prefix in %TAG directive")
-      } else Ok(bufToString(b)),
+    } else if (isDirective && cellGet(st.pos) == start) {
+      scanFail(start, start + 1, "tag URI prefix", "expected URI prefix in %TAG directive")
+    } else Ok(bufToString(b))
   }
 }
 
 def scanDirectiveIgnoredLine(st: ScanState): Result Void ScanErr = {
-  while (peek(st) == 32 || peek(st) == 9) {
-    skipOne(st)
+  for () {
+    if (peek(st) == 32 || peek(st) == 9) { skipOne(st); continue() } else ()
   };
   if (peek(st) == 35) {
-    while (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
-      skipOne(st)
+    for () {
+      if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) { skipOne(st); continue() } else ()
     }
   } else ();
   if (isBreakByte(peek(st)) || isEofByte(peek(st))) {
@@ -599,7 +594,7 @@ def fetchDirective(st: ScanState): Result Void ScanErr = {
   skipOne(st); // '%'
   let name = scanDirectiveName(st)?;
   if (name == "YAML") {
-    while (peek(st) == 32 || peek(st) == 9) skipOne(st);
+    for () { if (peek(st) == 32 || peek(st) == 9) { skipOne(st); continue() } else () };
     let major = scanYamlVersionNumber(st)?;
     if (peek(st) != 46) {
       let p = cellGet(st.pos);
@@ -613,13 +608,13 @@ def fetchDirective(st: ScanState): Result Void ScanErr = {
       Ok(())
     }
   } else if (name == "TAG") {
-    while (peek(st) == 32 || peek(st) == 9) skipOne(st);
+    for () { if (peek(st) == 32 || peek(st) == 9) { skipOne(st); continue() } else () };
     let handle = scanTagHandle(st, true)?;
     if (!isBlankByte(peek(st))) {
       let p = cellGet(st.pos);
       scanFail(p, p + 1, "whitespace", "expected whitespace after %TAG handle")
     } else {
-      while (isBlankByte(peek(st))) skipOne(st);
+      for () { if (isBlankByte(peek(st))) { skipOne(st); continue() } else () };
       let prefix = scanTagUri(st, true)?;
       let end = cellGet(st.pos);
       scanDirectiveIgnoredLine(st)?;
@@ -628,7 +623,7 @@ def fetchDirective(st: ScanState): Result Void ScanErr = {
     }
   } else {
     // Reserved/unknown directives are ignored per YAML 1.2 spec
-    while (!isBreakByte(peek(st)) && !isEofByte(peek(st))) skipOne(st);
+    for () { if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) { skipOne(st); continue() } else () };
     let _ = skipLineBreak(st);
     Ok(())
   }
@@ -650,9 +645,9 @@ def fetchDocIndicator(st: ScanState, kind: YamlTok): Result Void ScanErr = {
   match kind {
     TokDocEnd -> {
       // After `...`, only whitespace, comment, and newline/EOF are permitted on the same line
-      while (peek(st) == 32 || peek(st) == 9) skipOne(st);
+      for () { if (peek(st) == 32 || peek(st) == 9) { skipOne(st); continue() } else () };
       if (peek(st) == 35) {
-        while (!isBreakByte(peek(st)) && !isEofByte(peek(st))) skipOne(st)
+        for () { if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) { skipOne(st); continue() } else () }
       } else ();
       if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
         let p = cellGet(st.pos);
@@ -787,8 +782,8 @@ def fetchAnchorOrAlias(st: ScanState, isAnchor: Bool): Result Void ScanErr = {
   let start = cellGet(st.pos);
   skipOne(st); // '&' or '*'
   let nameStart = cellGet(st.pos);
-  while (isAnchorChar(peek(st))) {
-    skipOne(st)
+  for () {
+    if (isAnchorChar(peek(st))) { skipOne(st); continue() } else ()
   };
   let end = cellGet(st.pos);
   if (end == nameStart) {
@@ -830,20 +825,16 @@ def fetchTag(st: ScanState): Result Void ScanErr = {
       Ok(())
     } else {
       // Check if there is a second `!` forming a named handle `!h!suffix` or `!!suffix`
-      let scanP = cellNew(afterBang);
-      let foundSecondBang = cellNew(false);
-      while (cellGet(scanP) < st.len && isWordChar(strByteAt(st.src, cellGet(scanP)))) {
-        cellSet(scanP, cellGet(scanP) + 1)
+      let scanP = for (p = afterBang) {
+        if (p < st.len && isWordChar(strByteAt(st.src, p))) continue(p + 1) else p
       };
-      if (cellGet(scanP) < st.len && strByteAt(st.src, cellGet(scanP)) == 33) {
-        cellSet(foundSecondBang, true)
-      } else ();
+      let foundSecondBang = scanP < st.len && strByteAt(st.src, scanP) == 33;
 
-      if (cellGet(foundSecondBang)) {
-        let handleEnd = cellGet(scanP) + 1;
+      if (foundSecondBang) {
+        let handleEnd = scanP + 1;
         let handle = ptrSliceFromStr(st.src, start, handleEnd - start);
         // Advance scanner past second '!'
-        while (cellGet(st.pos) < handleEnd) skipOne(st);
+        for () { if (cellGet(st.pos) < handleEnd) { skipOne(st); continue() } else () };
         let suffix = scanTagUri(st, false)?;
         emitTok(st, TokTag(handle, suffix), start, cellGet(st.pos));
         cellSet(st.lastJsonLike, false);
@@ -861,21 +852,15 @@ def fetchTag(st: ScanState): Result Void ScanErr = {
 // ---- Block Scalars (`|` and `>`) ----
 
 def scanBlockScalarBreaks(st: ScanState, blockIndent: Int, breaks: StringBuf): Result Void ScanErr = {
-  let maxIndent = cellNew(0);
-  let cont = cellNew(true);
-  while (cellGet(cont)) {
-    while (cellGet(st.col) < blockIndent && peek(st) == 32) {
-      skipOne(st)
+  for () {
+    for () {
+      if (cellGet(st.col) < blockIndent && peek(st) == 32) { skipOne(st); continue() } else ()
     };
-    if (cellGet(st.col) > cellGet(maxIndent)) {
-      cellSet(maxIndent, cellGet(st.col))
-    } else ();
     if (isBreakByte(peek(st))) {
       let _ = skipLineBreak(st);
-      bufPushByte(breaks, 10)
-    } else {
-      cellSet(cont, false)
-    }
+      bufPushByte(breaks, 10);
+      continue()
+    } else ()
   };
   Ok(())
 }
@@ -887,201 +872,145 @@ def fetchBlockScalar(st: ScanState, isLiteral: Bool): Result Void ScanErr = {
   skipOne(st); // '|' or '>'
 
   // Parse optional chomping ('-' = -1 strip, '+' = 1 keep, 0 = clip) & explicit indent (1..9)
-  let chomp = cellNew(0);
-  let increment = cellNew(0);
-  let parseHeader = cellNew(true);
-  let hdrErr: Cell (Option ScanErr) = cellNew(None);
-  while (cellGet(parseHeader)) {
+  let (chomp, increment) = for (c = 0, inc = 0) {
     let b = peek(st);
     if (b == 45) {
-      if (cellGet(chomp) != 0) {
-        cellSet(hdrErr, Some(ScanErr { start: cellGet(st.pos), end: cellGet(st.pos) + 1, expected: "end of block header", hint: "duplicate chomping indicator" }));
-        cellSet(parseHeader, false)
-      } else {
-        cellSet(chomp, -1);
-        skipOne(st)
-      }
+      if (c != 0) Err(ScanErr { start: cellGet(st.pos), end: cellGet(st.pos) + 1, expected: "end of block header", hint: "duplicate chomping indicator" })
+      else { skipOne(st); continue(-1, inc) }
     } else if (b == 43) {
-      if (cellGet(chomp) != 0) {
-        cellSet(hdrErr, Some(ScanErr { start: cellGet(st.pos), end: cellGet(st.pos) + 1, expected: "end of block header", hint: "duplicate chomping indicator" }));
-        cellSet(parseHeader, false)
-      } else {
-        cellSet(chomp, 1);
-        skipOne(st)
-      }
+      if (c != 0) Err(ScanErr { start: cellGet(st.pos), end: cellGet(st.pos) + 1, expected: "end of block header", hint: "duplicate chomping indicator" })
+      else { skipOne(st); continue(1, inc) }
     } else if (b >= 49 && b <= 57) {
-      if (cellGet(increment) != 0) {
-        cellSet(hdrErr, Some(ScanErr { start: cellGet(st.pos), end: cellGet(st.pos) + 1, expected: "end of block header", hint: "duplicate indentation indicator" }));
-        cellSet(parseHeader, false)
-      } else {
-        cellSet(increment, b - 48);
-        skipOne(st)
-      }
-    } else {
-      cellSet(parseHeader, false)
-    }
-  };
-  match cellGet(hdrErr) {
-    Some(e) -> Err(e),
-    None -> {
-      // Skip trailing spaces and optional `# comment` (must be separated by whitespace)
-      let hadSpace = cellNew(false);
-      while (peek(st) == 32 || peek(st) == 9) {
-        cellSet(hadSpace, true);
-        skipOne(st)
-      };
-      if (peek(st) == 35 && cellGet(hadSpace)) {
-        while (!isBreakByte(peek(st)) && !isEofByte(peek(st))) skipOne(st)
-      } else ();
+      if (inc != 0) Err(ScanErr { start: cellGet(st.pos), end: cellGet(st.pos) + 1, expected: "end of block header", hint: "duplicate indentation indicator" })
+      else { skipOne(st); continue(c, b - 48) }
+    } else Ok((c, inc))
+  }?;
 
-      if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
+  // Skip trailing spaces and optional `# comment` (must be separated by whitespace)
+  let hadSpace = for (hs = false) {
+    if (peek(st) == 32 || peek(st) == 9) { skipOne(st); continue(true) } else hs
+  };
+  if (peek(st) == 35 && hadSpace) {
+    for () { if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) { skipOne(st); continue() } else () }
+  } else ();
+
+  if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
+    let p = cellGet(st.pos);
+    scanFail(p, p + 1, "newline or comment", "unexpected character in block scalar header")
+  } else {
+    let _ = skipLineBreak(st);
+    let minIndent = if (cellGet(st.indent) < 0) 0 else cellGet(st.indent) + 1;
+    let leadingBreaks = bufNew();
+    let bi = if (increment > 0) {
+      let bIndent = if (cellGet(st.indent) < 0) increment else cellGet(st.indent) + increment;
+      scanBlockScalarBreaks(st, bIndent, leadingBreaks)?;
+      bIndent
+    } else {
+      // Auto-detect indent from first non-empty line
+      let maxEmptyIndent = for (mei = 0) {
+        for () { if (peek(st) == 32) { skipOne(st); continue() } else () };
+        if (isBreakByte(peek(st))) {
+          let nextMei = if (cellGet(st.col) > mei) cellGet(st.col) else mei;
+          let _ = skipLineBreak(st);
+          bufPushByte(leadingBreaks, 10);
+          continue(nextMei)
+        } else mei
+      };
+      let detected = cellGet(st.col);
+      let atBoundary = isDocBoundary(st, 45) || isDocBoundary(st, 46);
+      let detBi = if (!atBoundary && !isEofByte(peek(st)) && detected >= minIndent) detected else minIndent;
+      if (!atBoundary && !isEofByte(peek(st)) && detected >= detBi && maxEmptyIndent > detBi) {
         let p = cellGet(st.pos);
-        scanFail(p, p + 1, "newline or comment", "unexpected character in block scalar header")
-      } else {
-        let _ = skipLineBreak(st);
-        let minIndent = if (cellGet(st.indent) < 0) 0 else cellGet(st.indent) + 1;
-        let blockIndent = cellNew(0);
-        let leadingBreaks = bufNew();
-        let indentErr: Cell (Option ScanErr) = cellNew(None);
-        if (cellGet(increment) > 0) {
-          cellSet(blockIndent, if (cellGet(st.indent) < 0) cellGet(increment) else cellGet(st.indent) + cellGet(increment));
-          scanBlockScalarBreaks(st, cellGet(blockIndent), leadingBreaks)?
-        } else {
-          // Auto-detect indent from first non-empty line
-          let maxEmptyIndent = cellNew(0);
-          let detect = cellNew(true);
-          while (cellGet(detect)) {
-            while (peek(st) == 32) skipOne(st);
-            if (isBreakByte(peek(st))) {
-              if (cellGet(st.col) > cellGet(maxEmptyIndent)) {
-                cellSet(maxEmptyIndent, cellGet(st.col))
-              } else ();
-              let _ = skipLineBreak(st);
-              bufPushByte(leadingBreaks, 10)
-            } else {
-              cellSet(detect, false)
-            }
-          };
-          let detected = cellGet(st.col);
-          let atBoundary = isDocBoundary(st, 45) || isDocBoundary(st, 46);
-          let bi = if (!atBoundary && !isEofByte(peek(st)) && detected >= minIndent) detected else minIndent;
-          cellSet(blockIndent, bi);
-          if (!atBoundary && !isEofByte(peek(st)) && detected >= bi && cellGet(maxEmptyIndent) > bi) {
+        scanFail(p, p + 1, "valid block scalar indentation", "leading empty line has more spaces than first content line")?
+      } else if (maxEmptyIndent > minIndent && (isEofByte(peek(st)) || detected < detBi) && peek(st) == 35 && detected < maxEmptyIndent) {
+        let p = cellGet(st.pos);
+        scanFail(p, p + 1, "valid block scalar indentation", "leading empty line has more spaces than trailing comment indentation")?
+      } else detBi
+    };
+
+    let out = bufNew();
+    let trailingBreaks = bufNew();
+
+    let canContinue = () ->
+      !isEofByte(peek(st))
+      && cellGet(st.col) >= bi
+      && !(cellGet(st.col) == 0 && (isDocBoundary(st, 45) || isDocBoundary(st, 46)));
+
+    // Push any leading breaks if there is content
+    if (canContinue()) {
+      bufPushStr(out, bufToString(leadingBreaks))
+    } else {
+      bufPushStr(trailingBreaks, bufToString(leadingBreaks))
+    };
+
+    let (hasContent, trailingLineBreak) = for (hc = false, tlb = false) {
+      if (canContinue()) {
+        // Consume any extra leading spaces beyond blockIndent
+        let extra = for (es = cellGet(st.col) - bi) {
+          if (peek(st) == 32) { skipOne(st); continue(es + 1) } else es
+        };
+        let isMoreIndented = extra > 0 || peek(st) == 9;
+        for (k = 0) {
+          if (k < extra) { bufPushByte(out, 32); continue(k + 1) } else ()
+        };
+        // Scan line content
+        for () {
+          if (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
             let p = cellGet(st.pos);
-            cellSet(indentErr, Some(ScanErr {
-              start: p,
-              end: p + 1,
-              expected: "valid block scalar indentation",
-              hint: "leading empty line has more spaces than first content line",
-            }))
-          } else if (cellGet(maxEmptyIndent) > minIndent && (isEofByte(peek(st)) || detected < bi) && peek(st) == 35 && detected < cellGet(maxEmptyIndent)) {
-            let p = cellGet(st.pos);
-            cellSet(indentErr, Some(ScanErr {
-              start: p,
-              end: p + 1,
-              expected: "valid block scalar indentation",
-              hint: "leading empty line has more spaces than trailing comment indentation",
-            }))
+            let b = strByteAt(st.src, p);
+            bufPushByte(out, b);
+            cellSet(st.pos, p + 1);
+            cellSet(st.col, cellGet(st.col) + 1);
+            continue()
           } else ()
         };
+        let hadBr = skipLineBreak(st);
+        let lineBreaks = bufNew();
+        scanBlockScalarBreaks(st, bi, lineBreaks)?;
+        let brStr = bufToString(lineBreaks);
+        let moreComing = canContinue();
+        if (moreComing) {
+          let nextMoreIndented = cellGet(st.col) > bi || peek(st) == 32 || peek(st) == 9;
+          if (isLiteral || isMoreIndented || nextMoreIndented) {
+            if (hadBr) bufPushByte(out, 10) else ();
+            bufPushStr(out, brStr)
+          } else if (strLen(brStr) > 0) {
+            // Folded scalar with empty lines: drop the single line break, keep empty-line breaks
+            bufPushStr(out, brStr)
+          } else {
+            // Folded scalar single line break -> space
+            bufPushByte(out, 32)
+          }
+        } else {
+          if (hadBr) bufPushByte(trailingBreaks, 10) else ();
+          bufPushStr(trailingBreaks, brStr)
+        };
+        continue(true, hadBr)
+      } else Ok((hc, tlb))
+    }?;
 
-        match cellGet(indentErr) {
-          Some(e) -> Err(e),
-          None -> {
-            let out = bufNew();
-            let trailingBreaks = bufNew();
-            let hasContent = cellNew(false);
-            let leadingSpaces = cellNew(false);
-            let trailingLineBreak = cellNew(false);
-            let bi = cellGet(blockIndent);
+    // Apply chomping to trailing breaks
+    if (chomp == 0) {
+      // Clip: single trailing '\n' if there was content and a line break
+      if (hasContent && trailingLineBreak) {
+        bufPushByte(out, 10)
+      } else ()
+    } else if (chomp == 1) {
+      // Keep: keep all trailing breaks
+      bufPushStr(out, bufToString(trailingBreaks))
+    } else {
+      // Strip: drop all trailing breaks
+      ()
+    };
 
-            let canContinue = () ->
-              !isEofByte(peek(st))
-              && cellGet(st.col) >= bi
-              && !(cellGet(st.col) == 0 && (isDocBoundary(st, 45) || isDocBoundary(st, 46)));
-
-            // Push any leading breaks if there is content
-            if (canContinue()) {
-              bufPushStr(out, bufToString(leadingBreaks))
-            } else {
-              bufPushStr(trailingBreaks, bufToString(leadingBreaks))
-            };
-
-            while (canContinue()) {
-              cellSet(hasContent, true);
-              // Consume any extra leading spaces beyond blockIndent
-              let extraSpaces = cellNew(cellGet(st.col) - bi);
-              while (peek(st) == 32) {
-                skipOne(st);
-                cellSet(extraSpaces, cellGet(extraSpaces) + 1)
-              };
-              let extra = cellGet(extraSpaces);
-              let isMoreIndented = extra > 0 || peek(st) == 9;
-              let k = cellNew(0);
-              while (cellGet(k) < extra) {
-                bufPushByte(out, 32);
-                cellSet(k, cellGet(k) + 1)
-              };
-              // Scan line content
-              while (!isBreakByte(peek(st)) && !isEofByte(peek(st))) {
-                let p = cellGet(st.pos);
-                let b = strByteAt(st.src, p);
-                bufPushByte(out, b);
-                cellSet(st.pos, p + 1);
-                cellSet(st.col, cellGet(st.col) + 1)
-              };
-              let hadBr = skipLineBreak(st);
-              cellSet(trailingLineBreak, hadBr);
-              let lineBreaks = bufNew();
-              scanBlockScalarBreaks(st, bi, lineBreaks)?;
-              let brStr = bufToString(lineBreaks);
-              let moreComing = canContinue();
-              if (moreComing) {
-                let nextMoreIndented = cellGet(st.col) > bi || peek(st) == 32 || peek(st) == 9;
-                if (isLiteral || isMoreIndented || nextMoreIndented) {
-                  if (hadBr) bufPushByte(out, 10) else ();
-                  bufPushStr(out, brStr)
-                } else if (strLen(brStr) > 0) {
-                  // Folded scalar with empty lines: drop the single line break, keep empty-line breaks
-                  bufPushStr(out, brStr)
-                } else {
-                  // Folded scalar single line break -> space
-                  bufPushByte(out, 32)
-                };
-                cellSet(leadingSpaces, nextMoreIndented)
-              } else {
-                if (hadBr) bufPushByte(trailingBreaks, 10) else ();
-                bufPushStr(trailingBreaks, brStr)
-              }
-            };
-
-            // Apply chomping to trailing breaks
-            let c = cellGet(chomp);
-            if (c == 0) {
-              // Clip: single trailing '\n' if there was content and a line break
-              if (cellGet(hasContent) && cellGet(trailingLineBreak)) {
-                bufPushByte(out, 10)
-              } else ()
-            } else if (c == 1) {
-              // Keep: keep all trailing breaks
-              bufPushStr(out, bufToString(trailingBreaks))
-            } else {
-              // Strip: drop all trailing breaks
-              ()
-            };
-
-            emitTok(
-              st,
-              TokScalar(bufToString(out), if (isLiteral) Literal else Folded),
-              start,
-              cellGet(st.pos)
-            );
-            cellSet(st.lastJsonLike, false);
-            Ok(())
-          },
-        }
-      }
-    },
+    emitTok(
+      st,
+      TokScalar(bufToString(out), if (isLiteral) Literal else Folded),
+      start,
+      cellGet(st.pos)
+    );
+    cellSet(st.lastJsonLike, false);
+    Ok(())
   }
 }
 
@@ -1089,27 +1018,21 @@ def fetchBlockScalar(st: ScanState, isLiteral: Bool): Result Void ScanErr = {
 
 def readHexCodepoint(st: ScanState, count: Int): Result Int ScanErr = {
   let start = cellGet(st.pos);
-  let val = cellNew(0);
-  let i = cellNew(0);
-  let err: Cell (Option ScanErr) = cellNew(None);
-  while (cellGet(i) < count && match cellGet(err) { None -> true, Some(_) -> false }) {
-    let b = peek(st);
-    if (isHexDigit(b)) {
-      cellSet(val, cellGet(val) * 16 + hexVal(b));
-      skipOne(st);
-      cellSet(i, cellGet(i) + 1)
-    } else {
-      cellSet(err, Some(ScanErr {
-        start: start,
-        end: cellGet(st.pos) + 1,
-        expected: intToStr(count) + " hex digits",
-        hint: "invalid hexadecimal escape sequence in double-quoted string",
-      }))
-    }
-  };
-  match cellGet(err) {
-    Some(e) -> Err(e),
-    None -> Ok(cellGet(val)),
+  for (i = 0, val = 0) {
+    if (i < count) {
+      let b = peek(st);
+      if (isHexDigit(b)) {
+        skipOne(st);
+        continue(i + 1, val * 16 + hexVal(b))
+      } else {
+        Err(ScanErr {
+          start: start,
+          end: cellGet(st.pos) + 1,
+          expected: intToStr(count) + " hex digits",
+          hint: "invalid hexadecimal escape sequence in double-quoted string",
+        })
+      }
+    } else Ok(val)
   }
 }
 
@@ -1121,20 +1044,18 @@ def fetchFlowScalar(st: ScanState, isDouble: Bool): Result Void ScanErr = {
   skipOne(st); // opening quote
 
   let out = bufNew();
-  let spaces = bufNew();
-  let breaks = bufNew();
-  let closed = cellNew(false);
-  let err: Cell (Option ScanErr) = cellNew(None);
 
-  while (!cellGet(closed) && !isEofByte(peek(st)) && match cellGet(err) { None -> true, Some(_) -> false }) {
-    // Document boundary at column 0 inside quoted string is invalid
-    if (isDocBoundary(st, 45) || isDocBoundary(st, 46)) {
-      cellSet(err, Some(ScanErr {
+  for () {
+    if (isEofByte(peek(st))) {
+      scanFail(start, cellGet(st.pos), if (isDouble) "closing '\"'" else "closing '''", "unterminated quoted scalar")
+    } else if (isDocBoundary(st, 45) || isDocBoundary(st, 46)) {
+      // Document boundary at column 0 inside quoted string is invalid
+      Err(ScanErr {
         start: cellGet(st.pos),
         end: cellGet(st.pos) + 3,
         expected: "closing quote",
         hint: "found unexpected document marker inside quoted scalar",
-      }))
+      })
     } else {
       let b = peek(st);
       if (b == quote) {
@@ -1142,10 +1063,18 @@ def fetchFlowScalar(st: ScanState, isDouble: Bool): Result Void ScanErr = {
           // Escaped single quote `''`
           bufPushByte(out, 39);
           skipOne(st);
-          skipOne(st)
+          skipOne(st);
+          continue()
         } else {
           skipOne(st);
-          cellSet(closed, true)
+          emitTok(
+            st,
+            TokScalar(bufToString(out), if (isDouble) DoubleQuoted else SingleQuoted),
+            start,
+            cellGet(st.pos)
+          );
+          cellSet(st.lastJsonLike, true);
+          Ok(())
         }
       } else if (isDouble && b == 92) {
         // Backslash escape in double-quoted scalar
@@ -1154,93 +1083,92 @@ def fetchFlowScalar(st: ScanState, isDouble: Bool): Result Void ScanErr = {
         if (isBreakByte(peek(st))) {
           // Escaped line break: fold away line break and leading whitespace on next line
           let _ = skipLineBreak(st);
-          while (isBlankByte(peek(st))) skipOne(st)
+          for () { if (isBlankByte(peek(st))) { skipOne(st); continue() } else () };
+          continue()
         } else {
           let e = peek(st);
           if (isEofByte(e)) {
-            cellSet(err, Some(ScanErr { start: escPos, end: cellGet(st.pos), expected: "escape character", hint: "unterminated escape sequence" }))
-          } else if (e == 48) { skipOne(st); bufPushByte(out, 0) } // \0
-          else if (e == 97) { skipOne(st); bufPushByte(out, 7) } // \a
-          else if (e == 98) { skipOne(st); bufPushByte(out, 8) } // \b
-          else if (e == 116 || e == 9) { skipOne(st); bufPushByte(out, 9) } // \t
-          else if (e == 110) { skipOne(st); bufPushByte(out, 10) } // \n
-          else if (e == 118) { skipOne(st); bufPushByte(out, 11) } // \v
-          else if (e == 102) { skipOne(st); bufPushByte(out, 12) } // \f
-          else if (e == 114) { skipOne(st); bufPushByte(out, 13) } // \r
-          else if (e == 101) { skipOne(st); bufPushByte(out, 27) } // \e
-          else if (e == 32) { skipOne(st); bufPushByte(out, 32) } // \
-          else if (e == 34) { skipOne(st); bufPushByte(out, 34) } // \"
-          else if (e == 47) { skipOne(st); bufPushByte(out, 47) } // \/
-          else if (e == 92) { skipOne(st); bufPushByte(out, 92) } // \\
-          else if (e == 78) { skipOne(st); let _ = pushUtf8(out, 133); () } // \N (NEL U+0085)
-          else if (e == 95) { skipOne(st); let _ = pushUtf8(out, 160); () } // \_ (NBSP U+00A0)
-          else if (e == 76) { skipOne(st); let _ = pushUtf8(out, 8232); () } // \L (LS U+2028)
-          else if (e == 80) { skipOne(st); let _ = pushUtf8(out, 8233); () } // \P (PS U+2029)
+            Err(ScanErr { start: escPos, end: cellGet(st.pos), expected: "escape character", hint: "unterminated escape sequence" })
+          } else if (e == 48) { skipOne(st); bufPushByte(out, 0); continue() } // \0
+          else if (e == 97) { skipOne(st); bufPushByte(out, 7); continue() } // \a
+          else if (e == 98) { skipOne(st); bufPushByte(out, 8); continue() } // \b
+          else if (e == 116 || e == 9) { skipOne(st); bufPushByte(out, 9); continue() } // \t
+          else if (e == 110) { skipOne(st); bufPushByte(out, 10); continue() } // \n
+          else if (e == 118) { skipOne(st); bufPushByte(out, 11); continue() } // \v
+          else if (e == 102) { skipOne(st); bufPushByte(out, 12); continue() } // \f
+          else if (e == 114) { skipOne(st); bufPushByte(out, 13); continue() } // \r
+          else if (e == 101) { skipOne(st); bufPushByte(out, 27); continue() } // \e
+          else if (e == 32) { skipOne(st); bufPushByte(out, 32); continue() } // \
+          else if (e == 34) { skipOne(st); bufPushByte(out, 34); continue() } // \"
+          else if (e == 47) { skipOne(st); bufPushByte(out, 47); continue() } // \/
+          else if (e == 92) { skipOne(st); bufPushByte(out, 92); continue() } // \\
+          else if (e == 78) { skipOne(st); let _ = pushUtf8(out, 133); continue() } // \N (NEL U+0085)
+          else if (e == 95) { skipOne(st); let _ = pushUtf8(out, 160); continue() } // \_ (NBSP U+00A0)
+          else if (e == 76) { skipOne(st); let _ = pushUtf8(out, 8232); continue() } // \L (LS U+2028)
+          else if (e == 80) { skipOne(st); let _ = pushUtf8(out, 8233); continue() } // \P (PS U+2029)
           else if (e == 120) {
             skipOne(st);
-            match readHexCodepoint(st, 2) {
-              Ok(cp) -> match pushUtf8(out, cp) { Ok(_) -> (), Err(se) -> cellSet(err, Some(se)) },
-              Err(se) -> cellSet(err, Some(se)),
-            }
+            let cp = readHexCodepoint(st, 2)?;
+            pushUtf8(out, cp)?;
+            continue()
           } else if (e == 117) {
             skipOne(st);
-            match readHexCodepoint(st, 4) {
-              Ok(cp) ->
-                if (cp >= 55296 && cp <= 56319 && peek(st) == 92 && peekAt(st, 1) == 117) {
-                  // UTF-16 surrogate pair
-                  skipOne(st);
-                  skipOne(st);
-                  match readHexCodepoint(st, 4) {
-                    Ok(lo) ->
-                      if (lo >= 56320 && lo <= 57343) {
-                        let full = 65536 + (cp - 55296) * 1024 + (lo - 56320);
-                        match pushUtf8(out, full) { Ok(_) -> (), Err(se) -> cellSet(err, Some(se)) }
-                      } else {
-                        cellSet(err, Some(ScanErr { start: escPos, end: cellGet(st.pos), expected: "low surrogate", hint: "invalid UTF-16 surrogate pair" }))
-                      },
-                    Err(se) -> cellSet(err, Some(se)),
-                  }
-                } else {
-                  match pushUtf8(out, cp) { Ok(_) -> (), Err(se) -> cellSet(err, Some(se)) }
-                },
-              Err(se) -> cellSet(err, Some(se)),
+            let cp = readHexCodepoint(st, 4)?;
+            if (cp >= 55296 && cp <= 56319 && peek(st) == 92 && peekAt(st, 1) == 117) {
+              // UTF-16 surrogate pair
+              skipOne(st);
+              skipOne(st);
+              let lo = readHexCodepoint(st, 4)?;
+              if (lo >= 56320 && lo <= 57343) {
+                let full = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                pushUtf8(out, full)?;
+                continue()
+              } else {
+                Err(ScanErr { start: escPos, end: cellGet(st.pos), expected: "low surrogate", hint: "invalid UTF-16 surrogate pair" })
+              }
+            } else {
+              pushUtf8(out, cp)?;
+              continue()
             }
           } else if (e == 85) {
             skipOne(st);
-            match readHexCodepoint(st, 8) {
-              Ok(cp) -> match pushUtf8(out, cp) { Ok(_) -> (), Err(se) -> cellSet(err, Some(se)) },
-              Err(se) -> cellSet(err, Some(se)),
-            }
+            let cp = readHexCodepoint(st, 8)?;
+            pushUtf8(out, cp)?;
+            continue()
           } else {
-            cellSet(err, Some(ScanErr {
+            Err(ScanErr {
               start: escPos,
               end: cellGet(st.pos) + 1,
               expected: "valid YAML escape sequence",
               hint: "unknown escape '\\" + ptrSliceFromStr(st.src, cellGet(st.pos), 1) + "'",
-            }))
+            })
           }
         }
       } else if (isBlankByte(b) || isBreakByte(b)) {
         // Collect whitespace and line breaks for YAML folding
         let sp = bufNew();
         let br = bufNew();
-        let hasBreak = cellNew(false);
-        while (isBlankByte(peek(st))) {
-          bufPushByte(sp, peek(st));
-          skipOne(st)
+        for () {
+          if (isBlankByte(peek(st))) {
+            bufPushByte(sp, peek(st));
+            skipOne(st);
+            continue()
+          } else ()
         };
-        while (isBreakByte(peek(st))) {
-          if (!cellGet(hasBreak)) {
-            cellSet(hasBreak, true);
-            let _ = skipLineBreak(st);
-            ()
-          } else {
-            let _ = skipLineBreak(st);
-            bufPushByte(br, 10)
-          };
-          while (isBlankByte(peek(st))) skipOne(st)
+        let hasBreak = for (hb = false) {
+          if (isBreakByte(peek(st))) {
+            if (!hb) {
+              let _ = skipLineBreak(st);
+              ()
+            } else {
+              let _ = skipLineBreak(st);
+              bufPushByte(br, 10)
+            };
+            for () { if (isBlankByte(peek(st))) { skipOne(st); continue() } else () };
+            continue(true)
+          } else hb
         };
-        if (cellGet(hasBreak)) {
+        if (hasBreak) {
           if (bufLen(br) > 0) {
             bufPushStr(out, bufToString(br))
           } else {
@@ -1248,33 +1176,17 @@ def fetchFlowScalar(st: ScanState, isDouble: Bool): Result Void ScanErr = {
           }
         } else {
           bufPushStr(out, bufToString(sp))
-        }
+        };
+        continue()
       } else {
         // Raw non-special byte (preserve multi-byte UTF-8 verbatim)
         let p = cellGet(st.pos);
         bufPushByte(out, strByteAt(st.src, p));
         cellSet(st.pos, p + 1);
-        cellSet(st.col, cellGet(st.col) + 1)
+        cellSet(st.col, cellGet(st.col) + 1);
+        continue()
       }
     }
-  };
-  let _ = spaces;
-  let _ = breaks;
-  match cellGet(err) {
-    Some(e) -> Err(e),
-    None ->
-      if (!cellGet(closed)) {
-        scanFail(start, cellGet(st.pos), if (isDouble) "closing '\"'" else "closing '''", "unterminated quoted scalar")
-      } else {
-        emitTok(
-          st,
-          TokScalar(bufToString(out), if (isDouble) DoubleQuoted else SingleQuoted),
-          start,
-          cellGet(st.pos)
-        );
-        cellSet(st.lastJsonLike, true);
-        Ok(())
-      },
   }
 }
 
@@ -1299,21 +1211,16 @@ def fetchPlainScalar(st: ScanState): Result Void ScanErr = {
   let out = bufNew();
   let spaces = bufNew();
   let breaks = bufNew();
-  let cont = cellNew(true);
-  let crossedNewline = cellNew(false);
 
-  while (cellGet(cont)) {
-    if (isDocBoundary(st, 45) || isDocBoundary(st, 46)) {
-      cellSet(cont, false)
-    } else {
+  let crossedNewline = for (cn = false) {
+    if (isDocBoundary(st, 45) || isDocBoundary(st, 46)) cn
+    else {
       // Scan non-blank characters on current line
       let lineStartPos = cellGet(st.pos);
-      let inner = cellNew(true);
-      while (cellGet(inner)) {
+      for () {
         let b = peek(st);
-        if (isBlankOrBreakOrEof(b) || isPlainStop(st)) {
-          cellSet(inner, false)
-        } else {
+        if (isBlankOrBreakOrEof(b) || isPlainStop(st)) ()
+        else {
           // Flush pending spaces/breaks before writing content
           if (bufLen(breaks) > 0) {
             bufPushStr(out, bufToString(breaks));
@@ -1326,27 +1233,23 @@ def fetchPlainScalar(st: ScanState): Result Void ScanErr = {
           let p = cellGet(st.pos);
           bufPushByte(out, strByteAt(st.src, p));
           cellSet(st.pos, p + 1);
-          cellSet(st.col, cellGet(st.col) + 1)
+          cellSet(st.col, cellGet(st.col) + 1);
+          continue()
         }
       };
 
-      if (cellGet(st.pos) == lineStartPos) {
-        cellSet(cont, false)
-      } else {
+      if (cellGet(st.pos) == lineStartPos) cn
+      else {
         // Collect trailing blanks & possible multiline continuation
         std.buf.bufClear(spaces);
         std.buf.bufClear(breaks);
-        let sawBr = cellNew(false);
-        let stopAfterWs = cellNew(false);
-        while (isBlankByte(peek(st)) || isBreakByte(peek(st))) {
+        let (sawBr, stopAfterWs) = for (sb = false, sawStop = false) {
           if (isBlankByte(peek(st))) {
-            if (!cellGet(sawBr)) {
-              bufPushByte(spaces, peek(st))
-            } else ();
-            skipOne(st)
-          } else {
-            if (!cellGet(sawBr)) {
-              cellSet(sawBr, true);
+            if (!sb) bufPushByte(spaces, peek(st)) else ();
+            skipOne(st);
+            continue(sb, sawStop)
+          } else if (isBreakByte(peek(st))) {
+            if (!sb) {
               let _ = skipLineBreak(st);
               ()
             } else {
@@ -1354,40 +1257,30 @@ def fetchPlainScalar(st: ScanState): Result Void ScanErr = {
               bufPushByte(breaks, 10)
             };
             // Check document markers at col 0
-            if (isDocBoundary(st, 45) || isDocBoundary(st, 46)) {
-              cellSet(stopAfterWs, true)
-            } else ()
-          }
+            let nextStop = sawStop || isDocBoundary(st, 45) || isDocBoundary(st, 46);
+            continue(true, nextStop)
+          } else (sb, sawStop)
         };
-        if (cellGet(sawBr)) {
-          cellSet(crossedNewline, true)
-        } else ();
-        if (cellGet(stopAfterWs) || isEofByte(peek(st)) || peek(st) == 35) {
+        let nextCn = cn || sawBr;
+        if (stopAfterWs || isEofByte(peek(st)) || peek(st) == 35) {
           // '#' after whitespace starts a comment, ending the plain scalar
-          cellSet(cont, false)
-        } else if (cellGet(sawBr)) {
+          nextCn
+        } else if (sawBr) {
           // Multiline plain scalar continues only if flowLevel > 0 or col >= minIndent
-          if (cellGet(st.flowLevel) == 0 && cellGet(st.col) < minIndent) {
-            cellSet(cont, false)
-          } else {
-            if (bufLen(breaks) == 0) {
-              bufPushByte(breaks, 32)
-            } else ();
-            if (isPlainStop(st)) {
-              cellSet(cont, false)
-            } else ()
+          if (cellGet(st.flowLevel) == 0 && cellGet(st.col) < minIndent) nextCn
+          else {
+            if (bufLen(breaks) == 0) bufPushByte(breaks, 32) else ();
+            if (isPlainStop(st)) nextCn else continue(nextCn)
           }
         } else {
           // Same line after spaces: check if next char stops plain scalar
-          if (isPlainStop(st)) {
-            cellSet(cont, false)
-          } else ()
+          if (isPlainStop(st)) nextCn else continue(nextCn)
         }
       }
     }
   };
 
-  if (cellGet(crossedNewline) && cellGet(st.flowLevel) == 0) {
+  if (crossedNewline && cellGet(st.flowLevel) == 0) {
     cellSet(st.allowSimpleKey, true)
   } else ();
   emitTok(st, TokScalar(bufToString(out), Plain), start, cellGet(st.pos));
@@ -1504,15 +1397,10 @@ pub def scanYaml(src: String, fileId: Int): Result (Vec (TokEntry YamlTok)) Scan
     lastJsonLike: cellNew(false),
   };
   emitTok(st, TokStreamStart, startPos, startPos);
-  let err: Cell (Option ScanErr) = cellNew(None);
-  while (!cellGet(st.done) && match cellGet(err) { None -> true, Some(_) -> false }) {
-    match fetchNextToken(st) {
-      Ok(_) -> (),
-      Err(e) -> cellSet(err, Some(e)),
-    }
-  };
-  match cellGet(err) {
-    Some(e) -> Err(e),
-    None -> Ok(st.tokens),
+  for () {
+    if (!cellGet(st.done)) {
+      fetchNextToken(st)?;
+      continue()
+    } else Ok(st.tokens)
   }
 }

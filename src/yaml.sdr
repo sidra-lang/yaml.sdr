@@ -112,24 +112,15 @@ pub def decodeAll(dec: Decoder a, raw: String): Result (List a) DecodeErr =
   match parseAll(raw) {
     Err(msg) -> Err(makeErr("$", msg)),
     Ok(vals) -> {
-      let out: Cell (List a) = cellNew(Nil);
-      let cur = cellNew(vals);
-      let err: Cell (Option DecodeErr) = cellNew(None);
-      while (match cellGet(cur) { Nil -> false, Cons(_, _) -> match cellGet(err) { None -> true, Some(_) -> false } }) {
-        match cellGet(cur) {
+      let initOut: List a = Nil;
+      for (cur = vals, out = initOut) {
+        match cur {
           Cons(v, rest) -> {
-            match run(dec, v) {
-              Ok(x) -> cellSet(out, Cons(x, cellGet(out))),
-              Err(e) -> cellSet(err, Some(e)),
-            };
-            cellSet(cur, rest)
+            let x = run(dec, v)?;
+            continue(rest, Cons(x, out))
           },
-          Nil -> (),
+          Nil -> Ok(listRev(out)),
         }
-      };
-      match cellGet(err) {
-        Some(e) -> Err(e),
-        None -> Ok(listRev(cellGet(out))),
       }
     },
   }

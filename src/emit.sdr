@@ -65,79 +65,65 @@ def needsQuoting(s: String, isKey: Bool): Bool = {
     ) true
     else if (s == "---" || s == "...") true
     else {
-      let i = cellNew(0);
-      let bad = cellNew(false);
-      while (cellGet(i) < n && !cellGet(bad)) {
-        let idx = cellGet(i);
-        let b = strByteAt(s, idx);
-        if (b < 32 || b == 127) {
-          cellSet(bad, true)
-        } else if (b == 58) {
-          // `:` at end or followed by space/tab
-          if (idx + 1 == n || strByteAt(s, idx + 1) == 32 || strByteAt(s, idx + 1) == 9) {
-            cellSet(bad, true)
-          } else ()
-        } else if (b == 35 && idx > 0 && (strByteAt(s, idx - 1) == 32 || strByteAt(s, idx - 1) == 9)) {
-          cellSet(bad, true)
-        } else if (isKey && (b == 44 || b == 91 || b == 93 || b == 123 || b == 125)) {
-          cellSet(bad, true)
-        } else ();
-        cellSet(i, idx + 1)
-      };
-      cellGet(bad)
+      for (idx = 0) {
+        if (idx < n) {
+          let b = strByteAt(s, idx);
+          if (b < 32 || b == 127) true
+          else if (b == 58 && (idx + 1 == n || strByteAt(s, idx + 1) == 32 || strByteAt(s, idx + 1) == 9)) true
+          else if (b == 35 && idx > 0 && (strByteAt(s, idx - 1) == 32 || strByteAt(s, idx - 1) == 9)) true
+          else if (isKey && (b == 44 || b == 91 || b == 93 || b == 123 || b == 125)) true
+          else continue(idx + 1)
+        } else false
+      }
     }
   }
 }
 
 def canEmitBlockString(s: String): Bool = {
   let n = strLen(s);
-  let i = cellNew(0);
-  let hasNewline = cellNew(false);
-  let ok = cellNew(true);
-  while (cellGet(i) < n && cellGet(ok)) {
-    let b = strByteAt(s, cellGet(i));
-    if (b == 10) {
-      cellSet(hasNewline, true)
-    } else if (b < 32 || b == 127) {
-      // Control chars (including \r, \t) -> use double-quoted for exact lossless round-trip
-      cellSet(ok, false)
-    } else ();
-    cellSet(i, cellGet(i) + 1)
+  let (ok, hasNewline) = for (i = 0, hasNl = false) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      if (b == 10) continue(i + 1, true)
+      else if (b < 32 || b == 127) (false, hasNl)
+      else continue(i + 1, hasNl)
+    } else (true, hasNl)
   };
-  cellGet(ok) && cellGet(hasNewline) && n > 1 && strByteAt(s, 0) != 32
+  ok && hasNewline && n > 1 && strByteAt(s, 0) != 32
 }
 
 def emitDoubleQuoted(b: StringBuf, s: String): Void = {
   bufPushByte(b, 34);
   let n = strLen(s);
-  let i = cellNew(0);
-  while (cellGet(i) < n) {
-    let c = strByteAt(s, cellGet(i));
-    if (c == 34) { bufPushStr(b, "\\\"") }
-    else if (c == 92) { bufPushStr(b, "\\\\") }
-    else if (c == 10) { bufPushStr(b, "\\n") }
-    else if (c == 13) { bufPushStr(b, "\\r") }
-    else if (c == 9) { bufPushStr(b, "\\t") }
-    else if (c == 0) { bufPushStr(b, "\\0") }
-    else if (c < 32 || c == 127) {
-      bufPushStr(b, "\\x");
-      bufPushByte(b, hexDigitByte(c / 16));
-      bufPushByte(b, hexDigitByte(c % 16))
-    } else {
-      bufPushByte(b, c)
-    };
-    cellSet(i, cellGet(i) + 1)
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) { bufPushStr(b, "\\\"") }
+      else if (c == 92) { bufPushStr(b, "\\\\") }
+      else if (c == 10) { bufPushStr(b, "\\n") }
+      else if (c == 13) { bufPushStr(b, "\\r") }
+      else if (c == 9) { bufPushStr(b, "\\t") }
+      else if (c == 0) { bufPushStr(b, "\\0") }
+      else if (c < 32 || c == 127) {
+        bufPushStr(b, "\\x");
+        bufPushByte(b, hexDigitByte(c / 16));
+        bufPushByte(b, hexDigitByte(c % 16))
+      } else {
+        bufPushByte(b, c)
+      };
+      continue(i + 1)
+    } else ()
   };
   bufPushByte(b, 34)
 }
 
-def emitIndent(b: StringBuf, spaces: Int): Void = {
-  let i = cellNew(0);
-  while (cellGet(i) < spaces) {
-    bufPushByte(b, 32);
-    cellSet(i, cellGet(i) + 1)
+def emitIndent(b: StringBuf, spaces: Int): Void =
+  for (i = 0) {
+    if (i < spaces) {
+      bufPushByte(b, 32);
+      continue(i + 1)
+    } else ()
   }
-}
 
 def emitBlockScalar(b: StringBuf, s: String, indentSpaces: Int): Void = {
   let n = strLen(s);
@@ -149,23 +135,21 @@ def emitBlockScalar(b: StringBuf, s: String, indentSpaces: Int): Void = {
   else bufPushStr(b, "|");
 
   let limit = if (endsWithNl && !endsWithTwoNl) n - 1 else n;
-  let i = cellNew(0);
-  let lineStart = cellNew(true);
-  while (cellGet(i) < limit) {
-    let c = strByteAt(s, cellGet(i));
-    if (cellGet(lineStart)) {
-      bufPushByte(b, 10);
-      if (c != 10) emitIndent(b, indentSpaces) else ();
-      cellSet(lineStart, false)
-    } else ();
-    if (c == 10) {
-      cellSet(lineStart, true)
-    } else {
-      bufPushByte(b, c)
-    };
-    cellSet(i, cellGet(i) + 1)
+  let endLineStart = for (i = 0, lineStart = true) {
+    if (i < limit) {
+      let c = strByteAt(s, i);
+      if (lineStart) {
+        bufPushByte(b, 10);
+        if (c != 10) emitIndent(b, indentSpaces) else ()
+      } else ();
+      if (c == 10) continue(i + 1, true)
+      else {
+        bufPushByte(b, c);
+        continue(i + 1, false)
+      }
+    } else lineStart
   };
-  if (endsWithTwoNl && cellGet(lineStart)) {
+  if (endsWithTwoNl && endLineStart) {
     bufPushByte(b, 10)
   } else ()
 }
@@ -218,13 +202,10 @@ def emitValue(b: StringBuf, opts: EmitOptions, v: Value, indent: Int, inlineFirs
     VArr(Nil) -> bufPushStr(b, "[]"),
     VObj(Nil) -> bufPushStr(b, "{}"),
     VArr(items) -> {
-      let cur = cellNew(items);
-      let first = cellNew(true);
-      while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
-        match cellGet(cur) {
+      for (cur = items, first = true) {
+        match cur {
           Cons(item, rest) -> {
-            if (cellGet(first)) {
-              cellSet(first, false);
+            if (first) {
               if (!inlineFirst) emitIndent(b, indent) else ()
             } else {
               bufPushByte(b, 10);
@@ -245,20 +226,17 @@ def emitValue(b: StringBuf, opts: EmitOptions, v: Value, indent: Int, inlineFirs
                 emitScalar(b, opts, item, indent + step)
               },
             };
-            cellSet(cur, rest)
+            continue(rest, false)
           },
           Nil -> (),
         }
       }
     },
     VObj(fields) -> {
-      let cur = cellNew(fields);
-      let first = cellNew(true);
-      while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
-        match cellGet(cur) {
+      for (cur = fields, first = true) {
+        match cur {
           Cons((k, fv), rest) -> {
-            if (cellGet(first)) {
-              cellSet(first, false);
+            if (first) {
               if (!inlineFirst) emitIndent(b, indent) else ()
             } else {
               bufPushByte(b, 10);
@@ -273,7 +251,7 @@ def emitValue(b: StringBuf, opts: EmitOptions, v: Value, indent: Int, inlineFirs
               bufPushByte(b, 10);
               emitValue(b, opts, fv, indent + step, false)
             };
-            cellSet(cur, rest)
+            continue(rest, false)
           },
           Nil -> (),
         }
@@ -298,18 +276,12 @@ pub def stringify(v: Value): String =
 pub def stringifyAll(docs: List Value): String = {
   let opts = defaultEmitOptions();
   let b = bufNew();
-  let cur = cellNew(docs);
-  let first = cellNew(true);
-  while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
-    match cellGet(cur) {
+  for (cur = docs, first = true) {
+    match cur {
       Cons(doc, rest) -> {
-        if (cellGet(first)) {
-          cellSet(first, false)
-        } else {
-          bufPushStr(b, "\n---\n")
-        };
+        if (!first) bufPushStr(b, "\n---\n") else ();
         emitValue(b, opts, doc, 0, true);
-        cellSet(cur, rest)
+        continue(rest, false)
       },
       Nil -> (),
     }
